@@ -36,6 +36,14 @@ export const coc7Pack: RulePack = {
   failForward: false,
   sanity: true,
   combat: true,
+  // 失败后暂停：孤注一掷 / 幸运改判 / 接受失败（任务 2）
+  checkPrompt: { onFail: 'pause', push: true, luck: true, allowPushCombat: false, allowPushSanity: false },
+  // 心理学固定暗骰（任务 5）
+  secretSkills: ['心理学'],
+  // 精神固化：SAN 低于克苏鲁神话时理智损失减半（任务 6）
+  mythosArmor: true,
+  // 属性触顶：掷出 90 追加 1d10，封顶 99；掷出 10 多出的 1 点随机给其它属性
+  attributeOverflow: { trigger: 90, die: 10, cap: 99, spillToOthers: true },
   sheetSchema: COC_SHEET_SCHEMA,
   icon: 'casino',
   instructions: [

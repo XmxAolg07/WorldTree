@@ -31,24 +31,38 @@ import { enterNode, initialState } from '../engine/resolver.js';
 /* ------------------------------------------------------------------ */
 
 /** 生成一名随机调查员（COC 结构，供没声明 sheetSchema 的老路径兜底） */
-export function rollInvestigator(seed = Date.now(), name = '调查员'): CocSheet {
+export function rollInvestigator(seed = Date.now(), name = '调查员', age?: number): CocSheet {
   const rng = makeRng(seed);
-  return createSheetFromSchema(COC_SHEET_SCHEMA, { seedRng: rng, rulePackId: 'coc7', name });
+  return createSheetFromSchema(COC_SHEET_SCHEMA, {
+    seedRng: rng,
+    rulePackId: 'coc7',
+    name,
+    age,
+    attributeOverflow: getRulePack('coc7').attributeOverflow,
+  });
 }
 
 /**
  * 按规则书声明的面板结构生成面板。
  *
  * 规则书没声明 schema（纯叙事类）时返回 undefined —— 这类规则本来就不该有面板。
+ * `age` 会在算资源上限之前套用年龄补正（CON 掉了 HP 上限也一起掉）。
  */
 export function rollSheetForPack(
   pack: RulePack,
   seed = Date.now(),
   name = '调查员',
+  age?: number,
 ): CocSheet | undefined {
   if (!pack.sheetSchema) return undefined;
   const rng = makeRng(seed);
-  return createSheetFromSchema(pack.sheetSchema, { seedRng: rng, rulePackId: pack.id, name });
+  return createSheetFromSchema(pack.sheetSchema, {
+    seedRng: rng,
+    rulePackId: pack.id,
+    name,
+    age,
+    attributeOverflow: pack.attributeOverflow,
+  });
 }
 
 function cloneSheetSafe(sheet: CocSheet | undefined): CocSheet | undefined {

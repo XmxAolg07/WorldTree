@@ -336,6 +336,25 @@ function buildSystem(input: PromptInput): string {
   }
   if (stateLines.length) blocks.push(`# 当前状态\n${stateLines.join('\n')}`);
 
+  // 理智与疯狂（任务 6）：恐惧症/躁狂症/不定性疯狂要真的影响叙事
+  const sanity = session.state.sanity;
+  if (
+    sanity &&
+    (sanity.indefinite || sanity.phobias.length || sanity.manias.length || sanity.bouts.length)
+  ) {
+    const lines: string[] = [];
+    if (sanity.indefinite) lines.push(`- 处于不定性疯狂（当天累计损失 ${sanity.todayLoss} 点 SAN）`);
+    if (sanity.phobias.length) lines.push(`- 恐惧症：${sanity.phobias.join('、')}`);
+    if (sanity.manias.length) lines.push(`- 躁狂症：${sanity.manias.join('、')}`);
+    const recent = sanity.bouts.slice(-2);
+    if (recent.length) lines.push(`- 近期发作：${recent.join('；')}`);
+    blocks.push(
+      `# 心理状态\n${lines.join('\n')}\n` +
+        '请在叙事里体现这些心理阴影：恐惧源出现时要写生理反应，躁狂被触发时要写失控，' +
+        '不要让角色表现得像没有受过伤。',
+    );
+  }
+
   const loreAfter = renderLore(loreHits, 'after_char');
   if (loreAfter) blocks.push(loreAfter);
 

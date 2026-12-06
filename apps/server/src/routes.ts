@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import {
   acceptsFromWorld,
   activeAbilities,
+  COC_DATA,
   improvementCheck,
   compileScript,
   getRulePack,
@@ -69,7 +70,7 @@ import {
   sessionTree,
 } from './services/sessions.js';
 import { characterToPng } from './content/png.js';
-import { generateOutro, runTurn } from './services/play.js';
+import { generateOutro, resumeTurn, runTurn } from './services/play.js';
 import { attack, beginCombat, endCombat, nextCombatTurn, readCombat } from './services/combat.js';
 import { parseIntent, runCheck } from './engine/resolver.js';
 import { acquire, withLock } from './lib/session-lock.js';
@@ -99,6 +100,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   /* ---------------- 规则包 ---------------- */
   app.get('/api/rulepacks', async () => listRulePacks());
+
+  /**
+   * COC 静态资料（技能注释 / 282→实际 229 个职业 / 武器 / 防具 / 载具 /
+   * 资产物价 / 疯狂表 / 属性注释 / 快速参考）。
+   *
+   * 单独一个端点而不是塞进 /api/rulepacks：这份数据有几百 KB，
+   * 只有百科页需要，不该让每个客户端启动都下载。
+   */
+  app.get('/api/coc-data', async () => COC_DATA);
 
   /* ---------------- 世界 ---------------- */
   app.get('/api/worlds', async () => {
@@ -484,9 +494,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
    * 让角色卡编辑页能给 D&D 之类的规则书掷各自的属性。
    */
   app.post('/api/characters/roll-sheet', async (req) => {
-    const body = (req.body ?? {}) as { rulePackId?: string; seed?: number };
+    const body = (req.body ?? {}) as { rulePackId?: string; seed?: number; age?: number };
     const pack = getRulePack(body.rulePackId ?? 'coc7');
-    const sheet = rollSheetForPack(pack, body.seed ?? Date.now());
+    const sheet = rollSheetForPack(pack, body.seed ?? Date.now(), undefined, body.age);
     if (!sheet) throw new Error(`规则包「${pack.name}」没有声明角色面板结构，无法随机生成`);
     return sheet;
   });
@@ -1285,6 +1295,65 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       for await (const ev of runTurn(payload, signal)) {
         send(ev);
         if (ev.type === 'done') finishRoomTurn(ev as never);
+      }
+    } catch (err) {
+      send({ type: 'error', message: (err as Error).message });
+    } finally {
+      release();
+      reply.raw.write('data: [DONE]\n\n');
+      reply.raw.end();
+    }
+    return reply;
+  });
+
+  /**
+   * 失败暂停后的三选一（任务 2）：孤注一掷 / 幸运改判 / 接受失败。
+   * 与 /api/chat 一样走 SSE；服务端只应用选择，然后从断点续跑。
+   */
+  app.post<{ Params: { id: string } }>('/api/sessions/:id/check-decision', async (req, reply) => {
+    const session = requireSessionAccess(req, reply, req.params.id);
+    if (!session) return reply;
+    const body = (req.body ?? {}) as { decision?: string; memberId?: string };
+    const decision: 'push' | 'luck' | 'accept' =
+      body.decision === 'push' || body.decision === 'luck' ? body.decision : 'accept';
+    const payload = {
+      sessionId: session.id,
+      content: '',
+      intent: 'continue' as const,
+      memberId: body.memberId,
+      resume: true,
+      decision,
+    };
+    const wantsStream = String(req.headers.accept ?? '').includes('text/event-stream');
+    const signal = AbortSignal.timeout(180_000);
+
+    if (!wantsStream) {
+      const events: unknown[] = [];
+      let done: unknown = null;
+      try {
+        await withLock(`turn:${session.id}`, async () => {
+          for await (const ev of resumeTurn(payload, signal)) {
+            events.push(ev);
+            if (ev.type === 'done') done = ev;
+          }
+        });
+        return { events, done };
+      } catch (err) {
+        return reply.code(500).send({ error: (err as Error).message });
+      }
+    }
+
+    const release = await acquire(`turn:${session.id}`);
+    reply.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    const send = (data: unknown) => reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
+    try {
+      for await (const ev of resumeTurn(payload, signal)) {
+        send(ev);
       }
     } catch (err) {
       send({ type: 'error', message: (err as Error).message });

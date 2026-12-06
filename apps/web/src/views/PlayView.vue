@@ -14,7 +14,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import type { CharacterAbility, CheckResult, Message, ScriptChoice, Session, World } from '@worldtree/shared';
+import type { CharacterAbility, Message, ScriptChoice, Session, World } from '@worldtree/shared';
 import { api } from '@/api';
 import { useAppStore } from '@/stores/app';
 import { askConfirm, askText, formatDateTime, toast } from '@/utils/ui';
@@ -82,6 +82,7 @@ const turnStream = useTurnStream({
 });
 const busy = turnStream.busy;
 const send = turnStream.send;
+const decide = turnStream.decide;
 const stopStreaming = turnStream.stopStreaming;
 
 const combat = useCombat(session, memberId);
@@ -125,11 +126,16 @@ const choices = computed<ScriptChoice[]>(() => {
   return lastAssistant.value?.meta?.choices ?? [];
 });
 
-const pendingCheck = computed<CheckResult | null>(() => {
-  const last = lastAssistant.value;
-  if (!last?.meta?.checks?.length) return null;
-  return last.meta.checks[0];
-});
+/**
+ * 失败暂停后的三选一（任务 2）。
+ * 数据来自 `session.state.pendingCheck`，所以刷新页面后按钮仍然在。
+ */
+const checkPrompt = computed(() => session.value?.state.pendingCheck ?? null);
+
+function decideCheck(choice: 'push' | 'luck' | 'accept'): void {
+  if (!checkPrompt.value || busy.value) return;
+  void decide(choice);
+}
 
 /** 模型建议但尚未掷的检定（玩家可确认或忽略） */
 const dismissedChecks = ref<Set<string>>(new Set());
@@ -420,16 +426,22 @@ onBeforeUnmount(() => {
             </template>
           </MessageBubble>
 
-          <!-- 掷骰提示 -->
-          <div v-if="pendingCheck && !busy" class="wt-check-hint wt-enter">
-            <span class="material-icons-outlined">casino</span>
+          <!-- 检定失败：三选一（孤注一掷 / 幸运改判 / 接受失败） -->
+          <div v-if="checkPrompt && !busy" class="wt-check-hint wt-enter">
+            <span class="material-icons-outlined">psychology_alt</span>
             <div class="wt-check-body">
-              <strong>需要进行检定：{{ pendingCheck.skill }}</strong>
-              <span class="wt-muted wt-small">难度 {{ pendingCheck.difficulty }} · {{ pendingCheck.detail || '命运正在等你掷下这一骰' }}</span>
+              <strong>检定失败：{{ checkPrompt.check.skill }}</strong>
+              <span class="wt-muted wt-small">
+                {{ checkPrompt.check.detail }} → {{ checkPrompt.check.label }}
+              </span>
             </div>
-            <mdui-button variant="tonal" @click="rollSkill(pendingCheck.skill, pendingCheck.difficulty)">
-              掷骰
+            <mdui-button v-if="checkPrompt.options.push" variant="tonal" @click="decideCheck('push')">
+              孤注一掷
             </mdui-button>
+            <mdui-button v-if="checkPrompt.options.luck" variant="outlined" @click="decideCheck('luck')">
+              幸运改判（−{{ checkPrompt.options.luckCost }}）
+            </mdui-button>
+            <mdui-button variant="text" @click="decideCheck('accept')">接受失败</mdui-button>
           </div>
 
           <!-- 检定建议 -->

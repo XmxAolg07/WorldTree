@@ -3,6 +3,7 @@ import type {
   CharacterCard,
   ChatRequest,
   CheckDifficulty,
+  CocData,
   CocSheet,
   DiceRoll,
   GameEvent,
@@ -96,6 +97,8 @@ export interface ScriptListItem {
 export const api = {
   /* 规则包 */
   listRulePacks: () => http.get<RulePack[]>('/api/rulepacks'),
+  /** COC 静态资料（百科用；体积较大，单独端点） */
+  cocData: () => http.get<CocData>('/api/coc-data'),
 
   /* 内容 */
   contentHealth: () => http.get<ContentHealth>('/api/content/health'),
@@ -141,7 +144,8 @@ export const api = {
     http.post<{ card: CharacterCard; warnings: string[] }>('/api/characters/import', { payload }),
   importCharacterPng: (base64: string) =>
     http.post<{ card: CharacterCard; warnings: string[] }>('/api/characters/import-png', { base64 }),
-  rollSheet: (rulePackId?: string) => http.post<CocSheet>('/api/characters/roll-sheet', { rulePackId }),
+  rollSheet: (rulePackId?: string, age?: number) =>
+    http.post<CocSheet>('/api/characters/roll-sheet', { rulePackId, age }),
 
   /* 图片资源（角色头像 / 世界书配图 / 世界封面） */
   uploadAsset: (data: string, prefix = 'img') =>
@@ -231,7 +235,8 @@ export interface StreamHandlers {
   signal?: AbortSignal;
 }
 
-export async function streamChat(req: ChatRequest, handlers: StreamHandlers): Promise<void> {
+/** 通用 SSE POST（聊天与「失败检定三选一」共用） */
+async function streamPost(url: string, body: unknown, handlers: StreamHandlers): Promise<void> {
   // 注意：这是原生 fetch，不走 http 封装，必须自己带 token。
   // 早先漏了这一行，表现就是「登录了，一点发送还是提示请登录」。
   const headers: Record<string, string> = {
@@ -241,10 +246,10 @@ export async function streamChat(req: ChatRequest, handlers: StreamHandlers): Pr
   const token = getToken();
   if (token) headers.Authorization = `Bearer ${token}`;
 
-  const res = await fetch('/api/chat', {
+  const res = await fetch(url, {
     method: 'POST',
     headers,
-    body: JSON.stringify(req),
+    body: JSON.stringify(body),
     signal: handlers.signal,
   });
 
@@ -291,6 +296,23 @@ export async function streamChat(req: ChatRequest, handlers: StreamHandlers): Pr
       }
     }
   }
+}
+
+export async function streamChat(req: ChatRequest, handlers: StreamHandlers): Promise<void> {
+  await streamPost('/api/chat', req, handlers);
+}
+
+/** 失败暂停后的三选一：push / luck / accept */
+export async function streamCheckDecision(
+  sessionId: string,
+  decision: 'push' | 'luck' | 'accept',
+  handlers: StreamHandlers,
+): Promise<void> {
+  await streamPost(
+    `/api/sessions/${encodeURIComponent(sessionId)}/check-decision`,
+    { decision },
+    handlers,
+  );
 }
 
 /* ------------------------------------------------------------------ */

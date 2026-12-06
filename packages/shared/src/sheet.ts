@@ -15,6 +15,8 @@
  */
 
 import { evaluateFormula, evalDiceFormula, expandDice } from './formula.js';
+import { applyAgeToAttributes, buildOf, damageBonusOf, moveRate } from './coc-derived.js';
+import { COC_SKILLS } from './coc-data.js';
 import type {
   CocSheet,
   RulePack,
@@ -28,6 +30,17 @@ import type {
 /* ------------------------------------------------------------------ */
 /* COC 的默认结构（也是旧存档的隐含结构）                                */
 /* ------------------------------------------------------------------ */
+
+/** 取注释的第一条要点，作为技能卡的一句话摘要 */
+function firstLine(text: string | undefined): string {
+  if (!text) return '';
+  const line =
+    text
+      .split(/\n+/)
+      .map((s) => s.replace(/^[·•\-*]\s*/, '').trim())
+      .find(Boolean) ?? '';
+  return line.length > 90 ? `${line.slice(0, 90)}…` : line;
+}
 
 /**
  * COC 7 版的面板结构。
@@ -56,74 +69,24 @@ export const COC_SHEET_SCHEMA: SheetSchema = {
     { key: 'mp', label: 'MP', maxFormula: 'floor(POW/5)', color: '#3d7ea6' },
     { key: 'san', label: 'SAN', maxFormula: 'POW', color: '#7d5a96' },
   ],
-  skills: [
-    {
-      key: '侦查', label: '侦查', baseFormula: '25', group: '感知',
-      tags: ['感知'],
-      description: '用视觉搜查现场，发现血迹、暗门、被翻动过的痕迹。',
-      effectText: '用于「看见不该错过的东西」。\\n\\n- 成功：你发现了那个细节，并且大致明白它意味着什么。\\n- 失败：你什么也没看见，或者看见但没当回事。',
-      examples: ['搜查旅馆房间', '检查尸体', '在书架上找夹层'],
-    },
-    {
-      key: '聆听', label: '聆听', baseFormula: '20', group: '感知',
-      tags: ['感知'],
-      description: '捕捉声响：脚步、低语、门后的呼吸。',
-      effectText: '用于「听见」。与**侦查**互补 —— 一个管看得见，一个管听得见。\\n\\n- 成功：你听清了大致的方位与人数。\\n- 失败：只有一片模糊的杂音。',
-      examples: ['听门后是否有人', '分辨走廊里的脚步方向', '在雨声里听到求救'],
-    },
-    {
-      key: '图书馆使用', label: '图书馆使用', baseFormula: '20', group: '知识',
-      tags: ['知识'],
-      description: '在档案、旧报纸与藏书里找到需要的那一条。',
-      effectText: '用于查阅资料。花费的时间应当被写进故事里 —— 查资料从来不是免费的。\\n\\n- 成功：找到关键记载，可能附一条新的线索。\\n- 失败：你翻到了东西，但它指向更糟的地方。',
-      examples: ['查二十七年前的船难报道', '找某个家族的族谱', '在教区档案里找失踪记录'],
-    },
-    {
-      key: '心理学', label: '心理学', baseFormula: '10', group: '感知',
-      tags: ['感知', '社交'],
-      description: '观察他人的情绪、动机与是否在说谎。',
-      effectText: '用于读人。注意：它读的是「人的状态」，不是「超自然真相」。\\n\\n- 成功：你判断出对方的真实情绪或隐瞒的方向。\\n- 失败：你把自己的不安投射到了对方身上。',
-      examples: ['判断目击者是否在隐瞒', '看穿神父的伪装', '安抚失控的同伴'],
-    },
-    {
-      key: '潜行', label: '潜行', baseFormula: '20', group: '行动',
-      tags: ['行动', '潜行'],
-      description: '悄悄移动，不发出声响、不被看见。',
-      effectText: '与对方的**聆听**或**侦查**对抗。\\n\\n- 成功：你移动到位，且没有被发现。\\n- 失败：脚下的一块木板响了。',
-      examples: ['摸进仓库后院', '跟在一辆马车后面', '从二楼绕开守卫'],
-    },
-    {
-      key: '闪避', label: '闪避', baseFormula: 'floor(DEX/2)', group: '行动',
-      tags: ['行动', '战斗'],
-      description: '在战斗中躲开攻击。',
-      effectText: '被攻击时可选择用闪避对抗。失败即被命中。\\n\\n基础值为 DEX 的一半，是战斗中最常用的防守手段。',
-      examples: ['躲开挥来的撬棍', '侧身避开扑咬', '在狭窄走廊里后撤'],
-    },
-    {
-      key: '格斗', label: '格斗', baseFormula: '25', group: '战斗',
-      tags: ['战斗'],
-      description: '拳脚、棍棒、刀械的近身攻击。',
-      effectText: '近战攻击检定。成功则造成伤害并加上伤害加值（按 STR+SIZ 查表）。\\n\\n失败不代表你什么都没做，而是**没打中有效的部位**。',
-      examples: ['用拳头打晕看守', '挥动铁管', '夺取对方的刀'],
-    },
-    {
-      key: '射击', label: '射击', baseFormula: '20', group: '战斗',
-      tags: ['战斗'],
-      description: '枪械与弓弩的远程攻击。',
-      effectText: '远程攻击检定。距离、光线、移动都会影响 —— 由主持人临时调整难度。\\n\\n在 COC 里枪械致命，但枪声会引来更糟的东西。',
-      examples: ['向雾里的轮廓开枪', '打断吊灯的绳索', '在黑暗中瞄准'],
-    },
-    {
-      key: '急救', label: '急救', baseFormula: '30', group: '知识',
-      tags: ['知识', '治疗'],
-      description: '止血、包扎、处理伤口与休克。',
-      effectText: '用于稳定伤势。成功可恢复少量 HP 或让濒死者多撑一会儿。\\n\\n- 成功：伤情稳定。\\n- 失败：你浪费了时间，血还在流。',
-      examples: ['给同伴包扎枪伤', '处理烧伤', '判断一个人是否还活着'],
-    },
-  ],
+  skills: COC_SKILLS.map((s) => ({
+    key: s.key,
+    label: s.name,
+    baseFormula: s.base,
+    group: s.group,
+    tags: [s.group],
+    // 只放一句话摘要：完整注释在 coc-data.ts，由百科单独拉取，
+    // 不塞进 /api/rulepacks —— 否则每个客户端启动都要多传几十 KB。
+    description: firstLine(s.note),
+  })),
   freeSkills: true,
   skillMax: 99,
-  derived: [{ key: 'MOV', label: 'MOV', formula: 'floor((DEX+SIZ)/2) > 0 ? 8 : 8' }],
+  // MOV / DB / Build 都是表驱动的（公式语言没有比较与查表），走 kind
+  derived: [
+    { key: 'MOV', label: 'MOV', kind: 'move', hint: 'DEX 与 SIZ 比较，再减年龄与护甲' },
+    { key: 'DB', label: '伤害加值', kind: 'damageBonus', hint: '按 STR+SIZ 查官方 DB 表' },
+    { key: 'BUILD', label: 'Build', kind: 'build', hint: '与伤害加值同表' },
+  ],
 };
 
 /* ------------------------------------------------------------------ */
@@ -191,6 +154,33 @@ export function attrVars(sheet: CocSheet | undefined | null): Record<string, num
   return sheet ? { ...sheet.attributes } : {};
 }
 
+/* ------------------------------------------------------------------ */
+/* 理智上限（任务 6：SAN 上限 = 99 − 克苏鲁神话）                        */
+/* ------------------------------------------------------------------ */
+
+/** 克苏鲁神话技能值；没有这个技能就是 0 */
+export function mythosValue(sheet: CocSheet | undefined | null): number {
+  const hit = sheet?.skills?.find((s) => s.name.includes('克苏鲁神话'));
+  return hit ? Math.max(0, Math.round(hit.value || 0)) : 0;
+}
+
+/** SAN 上限 = 99 − 神话（最低 0） */
+export function sanMaxOf(sheet: CocSheet): number {
+  return Math.max(0, 99 - mythosValue(sheet));
+}
+
+/**
+ * 把 SAN 上限压到 99 − 神话，并把当前值夹到范围内。
+ * 纯函数；建卡 / 继承 / 神话加点后调用。
+ */
+export function capSanMax(sheet: CocSheet): CocSheet {
+  if (typeof sheet.san !== 'number' || typeof sheet.sanMax !== 'number') return sheet;
+  const max = sanMaxOf(sheet);
+  const nextSan = Math.min(sheet.san, max);
+  if (sheet.sanMax === max && sheet.san === nextSan) return sheet;
+  return { ...sheet, sanMax: max, san: nextSan };
+}
+
 /** 把资源也并进变量表，公式里可以引用 `hp` 这类当前值 */
 export function formulaVars(sheet: CocSheet | undefined | null): Record<string, number> {
   const vars = attrVars(sheet);
@@ -224,6 +214,20 @@ export function computeDerived(sheet: CocSheet, defs: SheetDerivedDef[] | undefi
   if (!defs?.length) return [];
   const vars = formulaVars(sheet);
   return defs.map((d) => {
+    // 表驱动的派生项（MOV/DB/Build）：公式语言表达不了查表与比较，交给 coc-derived
+    if (d.kind) {
+      const built = computeDerivedByKind(sheet, d.kind);
+      return {
+        key: d.key,
+        label: d.label,
+        value: built.value,
+        text: built.value === null ? built.text : `${built.value}${d.suffix ?? ''}`,
+        suffix: d.suffix,
+      };
+    }
+    if (!d.formula) {
+      return { key: d.key, label: d.label, value: null, text: '—', suffix: d.suffix };
+    }
     const raw = evaluateFormula(d.formula, vars);
     const value = raw === null ? null : Math.round(raw);
     return {
@@ -234,6 +238,33 @@ export function computeDerived(sheet: CocSheet, defs: SheetDerivedDef[] | undefi
       suffix: d.suffix,
     };
   });
+}
+
+/** 内置派生算法。DB 是骰式（如 `1d4`），不是数字，所以 text 与 value 分开返回。 */
+function computeDerivedByKind(
+  sheet: CocSheet,
+  kind: NonNullable<SheetDerivedDef['kind']>,
+): { value: number | null; text: string } {
+  const attrs = sheet.attributes ?? {};
+  const str = typeof attrs.STR === 'number' ? attrs.STR : 0;
+  const siz = typeof attrs.SIZ === 'number' ? attrs.SIZ : 0;
+  const dex = typeof attrs.DEX === 'number' ? attrs.DEX : 0;
+  switch (kind) {
+    case 'move': {
+      const v = moveRate(dex, siz, { age: sheet.age });
+      return { value: v, text: String(v) };
+    }
+    case 'damageBonus': {
+      const r = damageBonusOf(str, siz);
+      return { value: null, text: r.damage };
+    }
+    case 'build': {
+      const b = buildOf(str, siz);
+      return { value: b, text: String(b) };
+    }
+    default:
+      return { value: null, text: '—' };
+  }
 }
 
 /** 按 schema 算某项属性的合法范围 */
@@ -259,6 +290,107 @@ export function computeSkillBase(sheet: CocSheet, def: SheetSkillDef): number {
 }
 
 /* ------------------------------------------------------------------ */
+/* 点数制车卡（任务 3）                                                 */
+/* ------------------------------------------------------------------ */
+
+export interface SkillSpendSummary {
+  /** 职业点预算；没有选职业 / 公式待定时为 0 */
+  occupationBudget: number;
+  /** 兴趣点预算 = INT × 2（官方规则，不是 ×0.8） */
+  interestBudget: number;
+  occupationSpent: number;
+  interestSpent: number;
+  /** 可用 − 已用；负数表示超支（不拦截） */
+  occupationRemaining: number;
+  interestRemaining: number;
+  warnings: string[];
+}
+
+/** 兴趣点 = INT×2 */
+export function interestPoints(int: number): number {
+  const v = Number.isFinite(int) ? int : 0;
+  return Math.max(0, Math.round(v * 2));
+}
+
+/**
+ * 职业点 = 职业属性公式算出来的值（学生 EDU×4、演员 EDU×2+APP×2……）。
+ *
+ * 职业属性里带「或」时公式为 null，需要玩家先二选一（写进
+ * `sheet.occupationAttrFormula`）。返回 null 表示「还需玩家确认」，
+ * 不要在这里替玩家取 max —— 任务书明确要求「或」是玩家二选一。
+ */
+export function occupationPoints(
+  occupation: { attrFormula: string | null } | null | undefined,
+  sheet: CocSheet,
+): number | null {
+  if (!occupation) return null;
+  const formula = sheet.occupationAttrFormula ?? occupation.attrFormula;
+  if (!formula) return null;
+  const v = evaluateFormula(formula, formulaVars(sheet));
+  if (v === null) return null;
+  return Math.max(0, Math.round(v));
+}
+
+/** 某技能的基准值（schema 里有定义就按公式算，没有就 0） */
+export function skillBaseOf(sheet: CocSheet, schema: SheetSchema | undefined, name: string): number {
+  const def = schema?.skills?.find((d) => d.label === name || d.key === name);
+  return def ? computeSkillBase(sheet, def) : 0;
+}
+
+/**
+ * 汇总技能点花费。
+ *
+ * 规则（用户明确要求）：
+ *  - 允许混点（职业点/兴趣点混用）与超支，不抛错、不拦截；
+ *  - 软上限：本职 80、兴趣 60，只给 warning；
+ *  - 克苏鲁神话允许点，不受软上限提示；
+ *  - 返回负数 remaining 表示超支。
+ */
+export function skillSpendSummary(
+  sheet: CocSheet,
+  schema: SheetSchema | undefined,
+  occupation?: { attrFormula: string | null } | null,
+): SkillSpendSummary {
+  const occupationBudget = occupation ? occupationPoints(occupation, sheet) ?? 0 : 0;
+  const interestBudget = interestPoints(sheet.attributes.INT ?? 0);
+  let occupationSpent = 0;
+  let interestSpent = 0;
+  const warnings: string[] = [];
+
+  for (const skill of sheet.skills ?? []) {
+    const base = skillBaseOf(sheet, schema, skill.name);
+    const delta = Math.max(0, Math.round((skill.value ?? 0) - base));
+    if (delta <= 0) continue;
+    const pool = skill.paidWith ?? (skill.occupation ? 'occupation' : 'interest');
+    if (pool === 'occupation') occupationSpent += delta;
+    else if (pool === 'interest') interestSpent += delta;
+    // free：不占点数，也不提示上限
+
+    if (pool !== 'free' && !skill.name.includes('克苏鲁神话')) {
+      const cap = pool === 'occupation' ? 80 : 60;
+      if ((skill.value ?? 0) > cap) {
+        warnings.push(`${skill.name} 超过${pool === 'occupation' ? '本职' : '兴趣'}软上限 ${cap}（只提示，不阻止保存）`);
+      }
+    }
+  }
+
+  const occupationRemaining = occupationBudget - occupationSpent;
+  const interestRemaining = interestBudget - interestSpent;
+  if (occupationRemaining < 0) warnings.push(`职业点超支 ${-occupationRemaining} 点`);
+  if (interestRemaining < 0) warnings.push(`兴趣点超支 ${-interestRemaining} 点`);
+
+  return {
+    occupationBudget,
+    interestBudget,
+    occupationSpent,
+    interestSpent,
+    occupationRemaining,
+    interestRemaining,
+    warnings,
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* 新建面板                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -266,6 +398,7 @@ export function computeSkillBase(sheet: CocSheet, def: SheetSkillDef): number {
 export function rollAttributes(
   schema: SheetSchema,
   rng: () => number,
+  overflow?: AttributeOverflowConfig,
 ): Record<string, number> {
   const out: Record<string, number> = {};
   for (const def of schema.attributes) {
@@ -276,6 +409,57 @@ export function rollAttributes(
       if (r.value !== undefined) value = r.value;
     }
     out[def.key] = Math.max(min, Math.min(max, Math.round(value)));
+  }
+  return overflow ? applyAttributeOverflow(out, rng, overflow) : out;
+}
+
+export interface AttributeOverflowConfig {
+  /** 触发值：掷到这个数就追加骰（COC 是 90） */
+  trigger: number;
+  /** 追加骰的面数（COC 是 1d10） */
+  die: number;
+  /** 封顶值（99） */
+  cap: number;
+  /** 超出封顶的点数是否随机分给其它未满属性 */
+  spillToOthers?: boolean;
+}
+
+/**
+ * 属性触顶（任务 4）。
+ *
+ * 「掷出 90 → 追加 1d10，封顶 99；掷出 10 多出来的 1 点随机给其它属性」。
+ * 纯函数、随机只走 rng，所以同 seed 可复现。
+ * 所有属性都满了就丢弃溢出点，不抛错。
+ */
+export function applyAttributeOverflow(
+  attributes: Record<string, number>,
+  rng: () => number,
+  config: AttributeOverflowConfig,
+): Record<string, number> {
+  const { trigger, die, cap, spillToOthers } = config;
+  if (!Number.isFinite(trigger) || !Number.isFinite(die) || die <= 0) return { ...attributes };
+  const out = { ...attributes };
+  const keys = Object.keys(out);
+  const spill: number[] = [];
+
+  for (const key of keys) {
+    if (out[key] !== trigger) continue;
+    const extra = Math.floor(Math.max(0, Math.min(0.999999999, rng())) * die) + 1;
+    const total = out[key] + extra;
+    out[key] = Math.min(cap, total);
+    spill.push(Math.max(0, total - cap));
+  }
+
+  if (!spillToOthers) return out;
+  for (const source of spill) {
+    if (!source) continue;
+    for (let i = 0; i < source; i++) {
+      // 只在未满的属性里挑，全部满了就丢弃 —— 不报错
+      const candidates = keys.filter((k) => out[k] < cap);
+      if (!candidates.length) return out;
+      const pick = candidates[Math.floor(Math.max(0, Math.min(0.999999999, rng())) * candidates.length)];
+      out[pick] = Math.min(cap, out[pick] + 1);
+    }
   }
   return out;
 }
@@ -288,13 +472,21 @@ export function rollAttributes(
  */
 export function createSheetFromSchema(
   schema: SheetSchema,
-  options: { seedRng?: () => number; rulePackId?: string; name?: string } = {},
+  options: {
+    seedRng?: () => number;
+    rulePackId?: string;
+    name?: string;
+    age?: number;
+    attributeOverflow?: AttributeOverflowConfig;
+  } = {},
 ): CocSheet {
-  const attributes = options.seedRng
-    ? rollAttributes(schema, options.seedRng)
+  const rolled = options.seedRng
+    ? rollAttributes(schema, options.seedRng, options.attributeOverflow)
     : Object.fromEntries(
         schema.attributes.map((d) => [d.key, Math.max(d.min ?? 1, Math.min(d.max ?? 99, d.default ?? 50))]),
       );
+  // 年龄补正必须在算资源上限之前：CON 掉了，HP 上限也要跟着掉
+  const attributes = options.age !== undefined ? applyAgeToAttributes(rolled, options.age) : rolled;
 
   const sheet: CocSheet = {
     attributes,
@@ -310,6 +502,7 @@ export function createSheetFromSchema(
     conditions: [],
     items: [],
   };
+  if (options.age !== undefined) sheet.age = Math.round(options.age);
   if (options.rulePackId) sheet.rulePackId = options.rulePackId;
   if (options.name) sheet.backstory = `${options.name}。`;
 
@@ -332,7 +525,8 @@ export function createSheetFromSchema(
     sheet.skills = schema.skills.map((d) => ({ name: d.label || d.key, value: computeSkillBase(sheet, d) }));
   }
 
-  return sheet;
+  // SAN 上限 = 99 − 神话（新卡神话 0，所以是 99）
+  return capSanMax(sheet);
 }
 
 /** 内部：写资源值（就地改，只在构造时用） */
@@ -422,7 +616,7 @@ export function migrateSheet(
   }
 
   if (options.rulePackId) next.rulePackId = options.rulePackId;
-  return next;
+  return capSanMax(next);
 }
 
 /**
@@ -450,7 +644,7 @@ export function normalizeSheet(sheet: CocSheet | undefined | null): CocSheet | u
   if (typeof out.sanMax !== 'number') out.sanMax = 0;
   if (out.luck === undefined) out.luck = out.attributes.LUCK;
   if (out.luckMax === undefined) out.luckMax = out.attributes.LUCK;
-  return out;
+  return capSanMax(out);
 }
 
 /** 面板是否「能用」：至少要有一个属性或一个资源 */

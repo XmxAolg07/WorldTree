@@ -10,7 +10,7 @@
  */
 import { ref, type Ref } from 'vue';
 import { shortId, type ChatIntent, type Message, type Session } from '@worldtree/shared';
-import { streamChat } from '@/api';
+import { streamChat, streamCheckDecision } from '@/api';
 import { toast } from '@/utils/ui';
 
 export interface SendOptions {
@@ -117,6 +117,12 @@ export function useTurnStream(deps: UseTurnStreamDeps) {
               case 'choices':
                 if (assistantDraft) assistantDraft.meta = { ...assistantDraft.meta, choices: ev.choices };
                 break;
+              case 'checkPrompt':
+                // 失败暂停：把待决检定挂到状态上，刷新后也能从服务端状态恢复
+                if (session.value) {
+                  session.value.state = { ...session.value.state, pendingCheck: ev.prompt };
+                }
+                break;
               case 'state':
                 if (session.value) session.value.state = ev.state;
                 deps.onState?.(ev.state);
@@ -163,10 +169,94 @@ export function useTurnStream(deps: UseTurnStreamDeps) {
     }
   }
 
+  /**
+   * 失败暂停后的三选一（任务 2）。不插入玩家消息，直接续跑并接收叙事。
+   */
+  async function decide(decision: 'push' | 'luck' | 'accept'): Promise<void> {
+    if (!session.value || busy.value) return;
+    busy.value = true;
+    streamingText.value = '';
+    const ctrl = new AbortController();
+    abortCtrl.value = ctrl;
+
+    // 本地先清掉暂停标记，避免按钮在流式期间重复可点
+    session.value.state = { ...session.value.state, pendingCheck: undefined };
+
+    let assistantDraft: Message | null = null;
+
+    try {
+      await streamCheckDecision(session.value.id, decision, {
+        signal: ctrl.signal,
+        onEvent: (ev) => {
+          switch (ev.type) {
+            case 'start':
+              assistantDraft = {
+                id: ev.messageId,
+                sessionId: session.value!.id,
+                role: 'assistant',
+                content: '',
+                meta: {},
+                createdAt: Date.now(),
+              };
+              messages.value.push(assistantDraft);
+              break;
+            case 'token':
+              streamingText.value += ev.text;
+              if (assistantDraft) assistantDraft.content = streamingText.value;
+              scrollToBottom(false);
+              break;
+            case 'checks':
+              if (assistantDraft) assistantDraft.meta = { ...assistantDraft.meta, checks: ev.checks };
+              break;
+            case 'events':
+              if (assistantDraft) assistantDraft.meta = { ...assistantDraft.meta, events: ev.events };
+              break;
+            case 'choices':
+              if (assistantDraft) assistantDraft.meta = { ...assistantDraft.meta, choices: ev.choices };
+              break;
+            case 'state':
+              if (session.value) session.value.state = ev.state;
+              deps.onState?.(ev.state);
+              break;
+            case 'notice':
+              toast(ev.text);
+              break;
+            case 'done':
+              if (session.value) session.value = ev.session;
+              {
+                const idx = messages.value.findIndex((m) => m.id === ev.message.id);
+                if (idx >= 0) messages.value[idx] = ev.message;
+                else if (assistantDraft) Object.assign(assistantDraft, ev.message);
+              }
+              break;
+            case 'error':
+              toast(ev.message);
+              break;
+          }
+        },
+        onError: (msg) => toast(msg),
+      });
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') toast((err as Error).message);
+    } finally {
+      if (assistantDraft) {
+        const draft = assistantDraft as Message;
+        const idx = messages.value.findIndex((m) => m.id === draft.id);
+        if (idx >= 0 && !messages.value[idx].content && !messages.value[idx].meta?.rolls) {
+          messages.value.splice(idx, 1);
+        }
+      }
+      busy.value = false;
+      streamingText.value = '';
+      abortCtrl.value = null;
+      await scrollToBottom();
+    }
+  }
+
   function stopStreaming() {
     abortCtrl.value?.abort();
     busy.value = false;
   }
 
-  return { busy, streamingText, abortCtrl, send, stopStreaming };
+  return { busy, streamingText, abortCtrl, send, decide, stopStreaming };
 }

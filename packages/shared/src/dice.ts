@@ -196,13 +196,28 @@ export function performCheck(opts: CheckOptions): CheckResult {
   };
 }
 
-/** 消耗幸运改判：每 1 点幸运换 1 点差额 */
+/**
+ * 消耗幸运改判：每 1 点幸运换 1 点差额。
+ *
+ * 规则（任务 2）：
+ *  - 大失败不能改判；
+ *  - 孤注一掷之后不能改判；
+ *  - 差额按**难度阈值**算（困难 = 目标/2、极难 = 目标/5），不是按技能原值。
+ */
 export function spendLuckToSucceed(check: CheckResult, availableLuck: number): { check: CheckResult; spent: number } | null {
   if (check.success) return null;
-  const needed = check.roll - check.target;
+  if (check.outcome === 'fumble') return null;
+  if (check.pushed) return null;
+  const threshold = difficultyTarget(check.target, check.difficulty);
+  const needed = check.roll - threshold;
   if (needed <= 0 || needed > availableLuck) return null;
   const newRoll = check.roll - needed;
-  const outcome: CheckOutcome = newRoll <= Math.floor(check.target / 5) ? 'extreme' : newRoll <= Math.floor(check.target / 2) ? 'hard' : 'regular';
+  const outcome: CheckOutcome =
+    newRoll <= Math.floor(check.target / 5)
+      ? 'extreme'
+      : newRoll <= Math.floor(check.target / 2)
+        ? 'hard'
+        : 'regular';
   return {
     check: {
       ...check,

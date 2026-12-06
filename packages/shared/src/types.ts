@@ -73,6 +73,11 @@ export interface CheckResult {
   luckSpent?: number;
   /** 是否为孤注一掷 */
   pushed?: boolean;
+  /**
+   * 暗骰（任务 5）：完整数值仍在 meta 里，但前端默认遮罩，
+   * 玩家二次确认后才显示。引擎判定不受影响。
+   */
+  hidden?: boolean;
   detail?: string;
 }
 
@@ -96,6 +101,16 @@ export interface CocSkill {
   category?: string;
   /** 是否为职业技能 */
   occupation?: boolean;
+  /**
+   * 加在基础值之上的点数来自哪个池：
+   *  - 'occupation' 职业点
+   *  - 'interest'   兴趣点
+   *  - 'free'       不占点数（道具、剧情奖励等）
+   * 省略时按「occupation 标记」推断：本职 → 职业点，其余 → 兴趣点。
+   */
+  paidWith?: 'occupation' | 'interest' | 'free';
+  /** 明骰 / 暗骰（任务 5）。省略时按规则包 secretSkills 判定 */
+  visibility?: 'open' | 'secret';
 }
 
 /** 面板的一项属性（力/敏/智……） */
@@ -174,14 +189,31 @@ export interface SheetSkillDef {
   tags?: string[];
   /** 典型用法示例，百科里作为「什么时候用」的提示 */
   examples?: string[];
+  /**
+   * 明骰 / 暗骰（任务 5）。省略时按规则包的 secretSkills 判断。
+   * 'secret' = 默认遮罩，'open' = 强制明骰。
+   */
+  visibility?: 'open' | 'secret';
 }
 
 /** 只读派生展示项（伤害加值、移动力、先攻……） */
 export interface SheetDerivedDef {
   key: string;
   label: string;
-  /** 公式，结果四舍五入取整 */
-  formula: string;
+  /**
+   * 公式，结果四舍五入取整。
+   *
+   * 与 `kind` 二选一：`kind` 存在时用内置算法（表驱动的 DB/Build/MOV），
+   * 公式语言表达不了「STR+SIZ 查表」这类非线性规则。
+   */
+  formula?: string;
+  /**
+   * 内置派生算法：
+   *  - 'move'         MOV（DEX vs SIZ + 年龄/护甲减值）
+   *  - 'damageBonus'  伤害加值（STR+SIZ 查表）
+   *  - 'build'        Build（与 DB 同表）
+   */
+  kind?: 'move' | 'damageBonus' | 'build';
   /** 展示单位后缀，如 "米" */
   suffix?: string;
   hint?: string;
@@ -235,6 +267,11 @@ export interface CocSheet {
   /** 属性：键由 SheetSchema.attributes 声明 */
   attributes: Record<string, number>;
   skills: CocSkill[];
+  /**
+   * 年龄（建卡时记下）。存在时表示年龄补正**已经应用过**，
+   * 建卡流程据此避免重复加减。老存档没有这个字段。
+   */
+  age?: number;
 
   /* ---- COC 系的四个内置资源（保留平铺字段以兼容旧存档） ---- */
   hp: number;
@@ -255,6 +292,27 @@ export interface CocSheet {
 
   /** 这份面板是按哪本规则书建的（切换规则书时据此迁移字段） */
   rulePackId?: RulePackId;
+
+  /* ---- 点数制车卡（任务 3） ---- */
+  /** 职业序号（对应 coc-data 的 CocOccupation.index） */
+  occupationId?: number;
+  /** 职业名（冗余保存，职业表更新后旧卡仍可读） */
+  occupationName?: string;
+  /** 信用评级（职业范围只是提示，不强制） */
+  creditRating?: number;
+  /**
+   * 职业属性公式的最终选择。
+   * 职业属性里有「或」（如「力量或敏捷×2」）时由玩家二选一后写在这里；
+   * 没有「或」时与职业表的 attrFormula 相同。
+   */
+  occupationAttrFormula?: string | null;
+  /** 点数预算快照（展示用；实际以 occupationPoints/skillSpendSummary 现算为准） */
+  points?: {
+    occupation: number;
+    interest: number;
+    occupationSpent: number;
+    interestSpent: number;
+  };
 
   /** 状态标签 */
   conditions: string[];
@@ -743,6 +801,15 @@ export interface MessageMeta {
     sanAfter: number;
     temporaryInsane: boolean;
     bout?: string;
+    /** 不定性疯狂是否触发 */
+    indefiniteInsane?: boolean;
+    /** 不定性疯狂的总结症状 */
+    summaryBout?: string;
+    /** 新增恐惧症 / 躁狂症 */
+    phobia?: string;
+    mania?: string;
+    /** 精神固化是否生效 */
+    mythosArmor?: boolean;
     permanentInsane: boolean;
     detail: string;
   };
@@ -757,8 +824,74 @@ export interface Message {
   createdAt: number;
 }
 
-export interface SessionState {
-  vars: Record<string, unknown>;
+/**
+ * 理智状态。
+ *
+ * 「一天」不按真实时间算（红线：禁用 Date.now），由引擎用回合数
+ * 折算出 dayKey（默认每 24 回合一天）；跨天时 todayLoss 归零。
+ * bouts 只记文本，方便写进提示词与日志。
+ */
+export interface SanityState {
+  /** 当天累计损失 */
+  todayLoss: number;
+  /** 第几天（由回合数折算，跨天自动重置 todayLoss） */
+  dayKey: number;
+  /** 是否处于不定性疯狂 */
+  indefinite?: boolean;
+  /** 疯狂发作记录（即时症状 / 总结症状） */
+  bouts: string[];
+  /** 恐惧症（结构化） */
+  phobias: string[];
+  /** 躁狂症（结构化） */
+  manias: string[];
+}
+
+/** 世界书命中（与服务端 lib/lore 的 LoreHit 结构一致，放进状态便于续跑） */
+export interface PendingLoreHit {
+  entry: WorldBookEntry;
+  matched: string[];
+  reason: 'constant' | 'keyword' | 'secondary';
+  rolled?: number;
+  sticky?: boolean;
+}
+
+/**
+ * 失败暂停时保存的续跑上下文（任务 2）。
+ *
+ * A 阶段跑到「检定失败」就停下，把前半段已经算出来的东西全存进来；
+ * B 阶段只应用玩家的选择，然后从「事件判定之后」继续，不重跑前半段。
+ */
+export interface PendingCheckState {
+  /** 失败的那个检定 */
+  check: CheckResult;
+  /** 它在 checks 数组里的下标 */
+  checkIndex: number;
+  checks: CheckResult[];
+  rolls: DiceRoll[];
+  rollText?: string;
+  checkBlocked: boolean;
+  firedEvents: EventFireRecord[];
+  loreHits: PendingLoreHit[];
+  plotDrift: number;
+  plotMotifs?: string[];
+  nodeId?: string;
+  nodeDirective?: string;
+  scriptedChoices?: ScriptChoice[];
+  isEnding: boolean;
+  endingTitle?: string;
+  intent: ChatIntent;
+  content: string;
+  memberId?: string | null;
+  useAbility?: string;
+  /** 本回合 rng 的种子与已经消耗的次数，用于精确续跑 */
+  seed: number;
+  rngCalls: number;
+  turn: number;
+  /** 玩家可选哪些操作（服务端算好，前端只渲染） */
+  options: { push: boolean; luck: boolean; luckCost: number };
+}
+
+export interface SessionState {  vars: Record<string, unknown>;
   flags: string[];
   scene: string;
   nodeId?: string;
@@ -766,6 +899,18 @@ export interface SessionState {
   summary?: string;
   events: EventRuntimeState;
   rulePackId: RulePackId;
+  /**
+   * 失败后暂停时的待决检定（任务 2）。存在这里而不是 message_states：
+   * 它是「这一回合还没结束」的中间态，刷新后要能恢复按钮。
+   * 处理完必须清空。
+   */
+  pendingCheck?: PendingCheckState;
+  /**
+   * 理智状态（任务 6）。放在 state 而不是 sheet：
+   * 它是「这条世界线」的心理状态，换角色/换卡不该带走。
+   * 老存档没有这个字段 → 按空状态处理。
+   */
+  sanity?: SanityState;
   /** 世界线种子，保证随机可复现 */
   seed: number;
   /** 多人：队伍成员（单人时为空） */
@@ -820,8 +965,7 @@ export interface SessionState {
   };
 }
 
-export interface Session extends Timestamps {
-  id: ID;
+export interface Session extends Timestamps {  id: ID;
   worldId: ID;
   title: string;
   branchLabel: string;
@@ -916,6 +1060,41 @@ export interface RulePack {
    * 先攻用哪个属性键。默认 'DEX'。D&D 可用 'DEX'，其它系统可改成 '敏捷'。
    */
   initiativeAttribute?: string;
+  /**
+   * 属性触顶规则（任务 4）。
+   * 掷出 trigger（默认 90）时追加 1d(die)，封顶 cap；
+   * 超出 cap 的点数在 spillToOthers 时随机分给其它未满属性。
+   * 省略表示不启用（老行为）。
+   */
+  attributeOverflow?: {
+    trigger: number;
+    die: number;
+    cap: number;
+    spillToOthers?: boolean;
+  };
+  /**
+   * 检定失败后暂停，让玩家选「孤注一掷 / 幸运改判 / 接受失败」（任务 2）。
+   * 默认 'auto' = 旧行为。战斗/理智默认不能推骰。
+   */
+  checkPrompt?: {
+    onFail: 'auto' | 'pause';
+    push?: boolean;
+    luck?: boolean;
+    allowPushCombat?: boolean;
+    allowPushSanity?: boolean;
+    /** 暗骰失败时是否也暂停让玩家选择（默认 false：暗骰不弹） */
+    promptSecret?: boolean;
+  };
+  /**
+   * 默认暗骰的技能（任务 5）。COC 里心理学固定暗骰：
+   * 玩家不知道 KP 掷出了什么，只看到「KP 掷了 N 次骰」。
+   */
+  secretSkills?: string[];
+  /**
+   * 精神固化开关：SAN 低于克苏鲁神话技能值时，理智损失减半。
+   * 省略 = 不启用。
+   */
+  mythosArmor?: boolean;
   /** 是否支持战斗流程 */
   combat: boolean;
   /**
@@ -1241,6 +1420,7 @@ export type StreamEvent =
       log: string;
     }
   | { type: 'choices'; choices: ScriptChoice[] }
+  | { type: 'checkPrompt'; prompt: PendingCheckState }
   | { type: 'state'; state: SessionState }
   | { type: 'notice'; text: string }
   | { type: 'done'; message: Message; session: Session }
@@ -1278,6 +1458,10 @@ export interface ChatRequest {
   kpMode?: 'human' | 'ai';
   /** 私密消息：只发给这个成员（KP 耳语） */
   privateTo?: ID;
+  /** 内部：本回合从 state.pendingCheck 续跑（由 check-decision 端点写入） */
+  resume?: boolean;
+  /** 续跑时玩家对失败检定的选择 */
+  decision?: 'push' | 'luck' | 'accept';
 }
 
 export interface ListResult<T> {

@@ -2,18 +2,23 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
-  createSheetFromSchema,
+  applyAgeToSheet,
+  COC_OCCUPATIONS,
   computeDerived,
   computeResourceMax,
   computeSkillBase,
+  createSheetFromSchema,
   getSheetSchema,
   migrateSheet,
   resourceMax,
   resourceValue,
+  skillBaseOf,
+  skillSpendSummary,
   withResource,
   withResourceMax,
   type CharacterAbility,
   type CharacterCard,
+  type CocOccupation,
   type CocSheet,
   type RulePack,
 } from '@worldtree/shared';
@@ -149,6 +154,131 @@ const sheetDerived = computed(() =>
   form.sheet && schema.value ? computeDerived(form.sheet, schema.value.derived) : [],
 );
 
+/**
+ * 年龄补正只对 COC 系有意义（40s −5/+5、50s −10/+10……）。
+ * D&D 之类不显示这一栏，免得给玩家一个改了也没用的输入框。
+ */
+const ageApplicable = computed(() => ['coc7', 'coc-d100'].includes(sheetPack.value?.id ?? ''));
+const sheetAge = computed(() => form.sheet?.age ?? null);
+
+function setSheetAge(value: number): void {
+  if (!form.sheet || !Number.isFinite(value)) return;
+  form.sheet = applyAgeToSheet(form.sheet, value);
+  // 属性变了，HP/SAN 这类由属性推导的上限要重算
+  syncDerived();
+}
+
+/* ------------------------------------------------------------------ */
+/* 点数制车卡（职业点 / 兴趣点 / 软上限）                                */
+/* ------------------------------------------------------------------ */
+
+const isCocSheet = computed(() => ['coc7', 'coc-d100'].includes(sheetPack.value?.id ?? ''));
+
+const currentOccupation = computed<CocOccupation | null>(() => {
+  const id = form.sheet?.occupationId;
+  if (!id) return null;
+  return COC_OCCUPATIONS.find((o) => o.index === id) ?? null;
+});
+
+/** 职业点/兴趣点预算与花费（纯函数在 shared，这里只展示） */
+const spend = computed(() => {
+  if (!form.sheet || !schema.value) return null;
+  return skillSpendSummary(form.sheet, schema.value, currentOccupation.value);
+});
+
+/** 职业属性含「或」时，玩家在每个分组里各选一个 */
+const attrChoiceOptions = computed(() => currentOccupation.value?.attrChoices ?? []);
+
+function skillBaseValue(name: string): number {
+  return form.sheet && schema.value ? skillBaseOf(form.sheet, schema.value, name) : 0;
+}
+
+/** 选择职业：加入本职技能、标记点数池，不清空已加的点 */
+function chooseOccupation(index: number): void {
+  const occ = COC_OCCUPATIONS.find((o) => o.index === index);
+  if (!occ || !form.sheet) return;
+  const sheet = form.sheet;
+  sheet.occupationId = occ.index;
+  sheet.occupationName = occ.name;
+  sheet.occupationAttrFormula = occ.attrFormula ?? null;
+  if (
+    sheet.creditRating === undefined ||
+    sheet.creditRating < (occ.creditMin ?? 0) ||
+    sheet.creditRating > (occ.creditMax ?? 99)
+  ) {
+    sheet.creditRating = occ.creditMin ?? 0;
+  }
+
+  const wanted = new Set(occ.skills);
+  for (const s of sheet.skills) {
+    const isOcc = wanted.has(s.name);
+    s.occupation = isOcc;
+    if (isOcc) {
+      if (!s.paidWith) s.paidWith = 'occupation';
+    } else if (s.paidWith === 'occupation') {
+      // 换职业后旧的本职技能改吃兴趣点，已加的点保留
+      s.paidWith = 'interest';
+    }
+  }
+  for (const key of occ.skills) {
+    if (sheet.skills.some((s) => s.name === key)) continue;
+    sheet.skills.push({
+      name: key,
+      value: skillBaseValue(key),
+      occupation: true,
+      paidWith: 'occupation',
+    });
+  }
+  syncDerived();
+}
+
+/** 职业属性「或」：每个分组各选一个，拼成最终公式 */
+function chooseAttrGroup(groupIndex: number, formula: string): void {
+  if (!form.sheet || !currentOccupation.value) return;
+  const groups = attrChoiceOptions.value.map((g) => [...g]);
+  groups[groupIndex] = [formula];
+  form.sheet.occupationAttrFormula = groups.map((g) => g[0]).join('+');
+}
+
+function setCredit(value: number): void {
+  if (!form.sheet) return;
+  form.sheet.creditRating = Number.isFinite(value) ? Math.max(0, Math.min(99, Math.round(value))) : 0;
+}
+
+function toggleOccupation(i: number): void {
+  const s = form.sheet?.skills[i];
+  if (!s) return;
+  s.occupation = !s.occupation;
+  s.paidWith = s.occupation ? 'occupation' : 'interest';
+}
+
+function setPaidWith(i: number, value: string): void {
+  const s = form.sheet?.skills[i];
+  if (!s) return;
+  s.paidWith = value as 'occupation' | 'interest' | 'free';
+}
+
+/** COC 调查员背景 8 项 */
+const backgroundFields: { key: string; label: string }[] = [
+  { key: 'backstory', label: '背景故事' },
+  { key: 'ideology', label: '思想与信念' },
+  { key: 'significantPeople', label: '重要之人' },
+  { key: 'meaningfulPlaces', label: '意义非凡之地' },
+  { key: 'treasuredPossessions', label: '宝贵之物' },
+  { key: 'traits', label: '特质' },
+  { key: 'injuries', label: '伤口与疤痕' },
+  { key: 'phobias', label: '恐惧症与狂躁症' },
+];
+
+function backgroundValue(key: string): string {
+  return String((form.sheet as unknown as Record<string, unknown>)?.[key] ?? '');
+}
+
+function setBackground(key: string, value: string): void {
+  if (!form.sheet) return;
+  (form.sheet as unknown as Record<string, unknown>)[key] = value;
+}
+
 const skillMax = computed(() => schema.value?.skillMax ?? 99);
 const freeSkills = computed(() => schema.value?.freeSkills !== false);
 
@@ -158,7 +288,11 @@ function switchSheetPack(id: string): void {
   if (!next?.sheetSchema) return;
   sheetPackId.value = id;
   if (!form.sheet) {
-    form.sheet = createSheetFromSchema(next.sheetSchema, { rulePackId: id, name: form.name });
+    form.sheet = createSheetFromSchema(next.sheetSchema, {
+      rulePackId: id,
+      name: form.name,
+      attributeOverflow: next.attributeOverflow,
+    });
     return;
   }
   form.sheet = migrateSheet(form.sheet, next.sheetSchema, { rulePackId: id });
@@ -275,13 +409,17 @@ function enableSheet(): void {
     toast('当前规则书没有声明角色面板结构，无法启用面板');
     return;
   }
-  form.sheet = createSheetFromSchema(s, { rulePackId: sheetPack.value?.id, name: form.name });
+  form.sheet = createSheetFromSchema(s, {
+    rulePackId: sheetPack.value?.id,
+    name: form.name,
+    attributeOverflow: sheetPack.value?.attributeOverflow,
+  });
 }
 
 /** 按当前规则书的 schema 随机生成 */
 async function rollSheet(): Promise<void> {
   try {
-    form.sheet = await api.rollSheet(sheetPack.value?.id);
+    form.sheet = await api.rollSheet(sheetPack.value?.id, form.sheet?.age);
     toast(`已按「${sheetPack.value?.name ?? '规则书'}」随机生成`);
   } catch (err) {
     toast((err as Error).message);
@@ -592,6 +730,91 @@ onMounted(load);
           </div>
 
           <template v-if="form.sheet">
+            <!-- 年龄（COC 年龄补正） -->
+            <div v-if="ageApplicable" class="wt-field">
+              <div class="wt-label">年龄</div>
+              <p class="wt-small wt-muted" style="margin: 2px 0 8px">
+                40 多岁起每档 STR / CON / DEX / APP −5、EDU +5、MOV −1；30 多岁及以下不补正。
+              </p>
+              <input
+                :value="sheetAge ?? ''"
+                type="number"
+                min="0"
+                max="120"
+                placeholder="未填写"
+                class="wt-num-input"
+                @change="setSheetAge(($event.target as HTMLInputElement).valueAsNumber)"
+              />
+            </div>
+
+            <!-- 职业与点数（COC 点数制车卡） -->
+            <div v-if="isCocSheet" class="wt-field">
+              <div class="wt-label">职业与点数</div>
+              <p class="wt-small wt-muted" style="margin: 2px 0 8px">
+                选择职业后自动加入本职技能；职业点与兴趣点只做统计，超支会标红但**不阻止保存**。
+                职业属性里的「或」需要你二选一，不会自动取最大值。
+              </p>
+              <div class="wt-form-row" style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap">
+                <mdui-select
+                  :value="form.sheet.occupationId ? String(form.sheet.occupationId) : ''"
+                  variant="outlined"
+                  placeholder="选择职业"
+                  style="min-width: 220px"
+                  @change="chooseOccupation(Number(evValue($event)))"
+                >
+                  <mdui-menu-item v-for="o in COC_OCCUPATIONS" :key="o.index" :value="String(o.index)">
+                    {{ o.name }}
+                  </mdui-menu-item>
+                </mdui-select>
+                <label class="wt-small" style="display: inline-flex; align-items: center; gap: 6px">
+                  信用评级
+                  <input
+                    :value="form.sheet.creditRating ?? 0"
+                    type="number"
+                    min="0"
+                    max="99"
+                    class="wt-num-input"
+                    style="width: 80px"
+                    @change="setCredit(($event.target as HTMLInputElement).valueAsNumber)"
+                  />
+                </label>
+                <span v-if="currentOccupation" class="wt-small wt-muted">
+                  职业范围 {{ currentOccupation.creditText || '—' }}（仅提示）
+                </span>
+              </div>
+
+              <div v-if="attrChoiceOptions.length" class="wt-small" style="margin-top: 8px">
+                <div class="wt-muted">职业属性（每组选一个）：</div>
+                <div v-for="(g, gi) in attrChoiceOptions" :key="gi" style="margin-top: 4px">
+                  <label v-for="f in g" :key="f" style="margin-right: 12px">
+                    <input
+                      type="radio"
+                      :name="'attrgroup-' + gi"
+                      :checked="(form.sheet.occupationAttrFormula ?? '').split('+')[gi] === f"
+                      @change="chooseAttrGroup(gi, f)"
+                    />
+                    {{ f }}
+                  </label>
+                </div>
+              </div>
+
+              <div v-if="spend" class="wt-points-bar">
+                <span :class="{ bad: spend.occupationRemaining < 0 }">
+                  职业点 {{ spend.occupationSpent }} / {{ spend.occupationBudget }}
+                  <template v-if="spend.occupationRemaining < 0">（超支 {{ -spend.occupationRemaining }}）</template>
+                  <template v-else>（剩余 {{ spend.occupationRemaining }}）</template>
+                </span>
+                <span :class="{ bad: spend.interestRemaining < 0 }">
+                  兴趣点 {{ spend.interestSpent }} / {{ spend.interestBudget }}
+                  <template v-if="spend.interestRemaining < 0">（超支 {{ -spend.interestRemaining }}）</template>
+                  <template v-else>（剩余 {{ spend.interestRemaining }}）</template>
+                </span>
+              </div>
+              <ul v-if="spend?.warnings.length" class="wt-small wt-points-warn">
+                <li v-for="w in spend.warnings" :key="w">{{ w }}</li>
+              </ul>
+            </div>
+
             <!-- 资源 -->
             <div v-if="sheetResources.length" class="wt-field">
               <div class="wt-label">{{ schema?.resourceLabel || '状态' }}</div>
@@ -660,7 +883,11 @@ onMounted(load);
               </div>
               <div class="wt-skill-editor">
                 <div v-for="(s, i) in form.sheet.skills" :key="i" class="wt-skill-row">
+                  <label class="wt-skill-occ" :title="s.occupation ? '本职技能' : '非本职技能'">
+                    <input type="checkbox" :checked="!!s.occupation" @change="toggleOccupation(i)" />
+                  </label>
                   <input v-model="s.name" class="wt-text-input" />
+                  <span class="wt-skill-base" :title="'该技能的基础值（不含点数）'">{{ skillBaseValue(s.name) }}</span>
                   <input
                     v-model.number="s.value"
                     type="number"
@@ -668,6 +895,16 @@ onMounted(load);
                     :max="skillMax"
                     class="wt-num-input wt-num-sm"
                   />
+                  <select
+                    class="wt-paid-select"
+                    :value="s.paidWith ?? (s.occupation ? 'occupation' : 'interest')"
+                    title="点数来源"
+                    @change="setPaidWith(i, ($event.target as HTMLSelectElement).value)"
+                  >
+                    <option value="occupation">职业</option>
+                    <option value="interest">兴趣</option>
+                    <option value="free">自由</option>
+                  </select>
                   <mdui-button-icon
                     icon="restart_alt"
                     small
@@ -676,6 +913,23 @@ onMounted(load);
                   />
                   <mdui-button-icon icon="close" small @click="removeSkill(i)" />
                 </div>
+              </div>
+              <p v-if="isCocSheet" class="wt-small wt-muted" style="margin: 6px 0 0">
+                左侧勾选 = 本职技能；右侧「职业/兴趣/自由」决定加的点数从哪个池扣。软上限：本职 80、兴趣 60（只提示）。
+              </p>
+            </div>
+
+            <!-- 背景 8 项 -->
+            <div v-if="isCocSheet" class="wt-field">
+              <div class="wt-label">调查员背景</div>
+              <div class="wt-form-row" v-for="f in backgroundFields" :key="f.key" style="margin-top: 8px">
+                <mdui-text-field
+                  :model-value="backgroundValue(f.key)"
+                  :label="f.label"
+                  variant="outlined"
+                  autosize
+                  @input="setBackground(f.key, ($event.target as any).value)"
+                ></mdui-text-field>
               </div>
             </div>
 
@@ -1136,6 +1390,49 @@ onMounted(load);
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.wt-skill-occ {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.wt-skill-base {
+  min-width: 28px;
+  text-align: right;
+  font-size: 12px;
+  opacity: 0.65;
+  font-variant-numeric: tabular-nums;
+}
+
+.wt-paid-select {
+  padding: 3px 6px;
+  border: 1px solid rgba(var(--mdui-color-outline), 0.5);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+}
+
+.wt-points-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-top: 10px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.wt-points-bar .bad {
+  color: #b03a2e;
+  font-weight: 600;
+}
+
+.wt-points-warn {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  color: #b03a2e;
 }
 
 .wt-save-bar {

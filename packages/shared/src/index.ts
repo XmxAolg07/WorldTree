@@ -9,6 +9,8 @@ export * from './events.js';
 export * from './script-dsl.js';
 export * from './abilities.js';
 export * from './coc-checks.js';
+export * from './coc-derived.js';
+export * from './coc-data.js';
 export * from './legacy.js';
 export * from './sillytavern.js';
 

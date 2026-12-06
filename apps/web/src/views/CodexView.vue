@@ -11,12 +11,16 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
+  computeDerived,
   evaluateFormula,
   STRATEGY_LIST,
+  type CocData,
+  type CocOccupation,
   type CocSheet,
   type RulePack,
   type SheetSchema,
 } from '@worldtree/shared';
+import { api } from '@/api';
 import { useRulePackStore } from '@/stores/rulepacks';
 import { renderMarkdown, firstParagraph } from '@/utils/markdown';
 
@@ -115,6 +119,101 @@ const activeSkillDef = computed(() => {
 /** 规则原文渲染成 HTML（已转义，见 utils/markdown） */
 const instructionsHtml = computed(() => renderMarkdown(activePack.value?.instructions));
 
+/* ------------------------------------------------------------------ */
+/* COC 资料库（技能注释 / 职业 / 武器 / 防具 / 载具 / 资产 / 疯狂表）      */
+/* ------------------------------------------------------------------ */
+
+const cocData = ref<CocData | null>(null);
+const cocTab = ref('occupations');
+const cocKeyword = ref('');
+
+/** 只有 COC 系规则书才显示资料库 */
+const showCocData = computed(
+  () => !!cocData.value && (activePack.value?.id ?? '').startsWith('coc'),
+);
+
+const cocTabs = computed(() => {
+  const d = cocData.value;
+  if (!d) return [];
+  return [
+    { key: 'occupations', label: '职业', count: d.occupations.length },
+    { key: 'weapons', label: '武器', count: d.weapons.length },
+    { key: 'armor', label: '防具', count: d.armor.length },
+    { key: 'vehicles', label: '载具', count: d.vehicles.length },
+    { key: 'assets', label: '资产物价', count: d.assets.reduce((n, t) => n + t.tiers.length, 0) },
+    {
+      key: 'madness',
+      label: '疯狂表',
+      count: d.madness.immediate.length + d.madness.phobias.length,
+    },
+    { key: 'attributes', label: '属性注释', count: d.attributeNotes.length },
+    { key: 'reference', label: '附录', count: d.optionalRules.length + d.poisons.length },
+  ];
+});
+
+const cocQuery = computed(() => cocKeyword.value.trim().toLowerCase());
+
+function cocMatch(...parts: (string | undefined | null)[]): boolean {
+  const q = cocQuery.value;
+  if (!q) return true;
+  return parts.filter(Boolean).join(' ').toLowerCase().includes(q);
+}
+
+const filteredOccupations = computed<CocOccupation[]>(() => {
+  const list = cocData.value?.occupations ?? [];
+  return list.filter((o) => cocMatch(o.name, o.skillsText, o.attrFormulaText, o.description));
+});
+const filteredWeapons = computed(() => {
+  const list = cocData.value?.weapons ?? [];
+  return list.filter((w) => cocMatch(w.name, w.skill, w.type, w.eras));
+});
+const filteredArmor = computed(() => {
+  const list = cocData.value?.armor ?? [];
+  return list.filter((a) => cocMatch(a.name, a.coverage, a.type, a.eras));
+});
+const filteredVehicles = computed(() => {
+  const list = cocData.value?.vehicles ?? [];
+  return list.filter((v) => cocMatch(v.name, v.skill, v.type, v.eras));
+});
+const filteredMadness = computed(() => {
+  const m = cocData.value?.madness;
+  if (!m) return { immediate: [], summary: [], phobias: [], manias: [] };
+  return {
+    immediate: m.immediate.filter((t) => cocMatch(t)),
+    summary: m.summary.filter((t) => cocMatch(t)),
+    phobias: m.phobias.filter((t) => cocMatch(t)),
+    manias: m.manias.filter((t) => cocMatch(t)),
+  };
+});
+
+/** 职业的本职技能展示：固定技能 + 任选项 */
+function occupationSkills(o: CocOccupation): string {
+  const fixed = o.skills.join('、');
+  const choices = o.skillChoices
+    .map((c) => c.label ?? (Array.isArray(c.from) ? `任选 ${c.count} 项：${c.from.join('、')}` : `任选 ${c.count} 项`))
+    .join('；');
+  return [fixed, choices].filter(Boolean).join('；');
+}
+
+/** 职业属性展示：「或」二选一时给出候选 */
+function occupationAttr(o: CocOccupation): string {
+  if (o.attrFormula) return o.attrFormula;
+  if (!o.attrChoices.length) return o.attrFormulaText || '—';
+  return o.attrChoices.map((g) => g.join(' 或 ')).join(' ＋ ');
+}
+
+async function loadCocData(): Promise<void> {
+  try {
+    cocData.value = await api.cocData();
+  } catch {
+    // 资料库加载失败不影响规则书本身
+    cocData.value = null;
+  }
+}
+
+/** 快速参考是 Markdown，交给统一的转义渲染器 */
+const cocQuickHtml = computed(() => renderMarkdown(cocData.value?.quickReference ?? ''));
+
 /** 示例面板：用当前 schema 造一个空壳，展示面板会渲染成什么样 */
 const sampleSheet = computed<CocSheet | null>(() => {
   const s = schema.value;
@@ -154,15 +253,12 @@ const sampleSheet = computed<CocSheet | null>(() => {
   return sheet;
 });
 
-/** 派生值展示（用和平台一致的公式求值） */
+/** 派生值展示（用和平台一致的算法：公式项走求值器，DB/MOV 走表驱动） */
 const derivedPreview = computed(() => {
   const s = schema.value;
   const sheet = sampleSheet.value;
   if (!s?.derived?.length || !sheet) return [];
-  return s.derived.map((d) => {
-    const v = evalDerived(sheet, d.formula);
-    return { key: d.key, label: d.label, text: v === null ? '—' : `${Math.round(v)}${d.suffix ?? ''}` };
-  });
+  return computeDerived(sheet, s.derived).map((d) => ({ key: d.key, label: d.label, text: d.text }));
 });
 
 /* ------------------------------------------------------------------ */
@@ -189,10 +285,6 @@ function evalMax(sheet: CocSheet, r: { key: string; maxFormula?: string; min?: n
   return v === null ? (r.max ?? 10) : Math.max(r.min ?? 0, Math.round(v));
 }
 
-function evalDerived(sheet: CocSheet, formula: string): number | null {
-  return evaluateFormula(formula, varsOf(sheet));
-}
-
 /* ------------------------------------------------------------------ */
 
 function selectPack(id: string): void {
@@ -216,6 +308,8 @@ onMounted(async () => {
   const q = String(route.query.pack ?? '');
   activeId.value = store.byId(q) ? q : packs.value[0]?.id ?? '';
   loading.value = false;
+  // 资料库是独立端点，晚一点拉也不影响首屏
+  void loadCocData();
 });
 
 // 支持从外部链接直接带 ?pack= 进来
@@ -545,6 +639,227 @@ watch(
           <h3>规则原文</h3>
           <div class="wt-empty-inline">
             这本规则书没有写 <code>instructions</code>，平台会用一段通用兜底文案。
+          </div>
+        </section>
+
+        <!-- COC 资料库（只读） -->
+        <section v-if="showCocData && cocData" class="wt-codex-section wt-coc-data">
+          <h3>COC 资料库</h3>
+          <p class="wt-small wt-muted">
+            来自参考卡《COC7空白卡CY22.3.xlsx》的只读资料：{{ cocData.occupations.length }} 个职业、{{
+              cocData.weapons.length
+            }}
+            件武器、{{ cocData.armor.length }} 件防具、{{ cocData.vehicles.length }} 种载具。生成脚本
+            <code>tools/gen-coc-data.py</code>，运行时不解析 xlsx。
+          </p>
+
+          <div class="wt-coc-tabs">
+            <button
+              v-for="t in cocTabs"
+              :key="t.key"
+              class="wt-coc-tab"
+              :class="{ active: cocTab === t.key }"
+              @click="cocTab = t.key"
+            >
+              {{ t.label }}<span class="wt-coc-count">{{ t.count }}</span>
+            </button>
+          </div>
+
+          <mdui-text-field
+            v-model="cocKeyword"
+            placeholder="在资料库里筛选（职业名 / 技能 / 武器名…）"
+            variant="outlined"
+            clearable
+            class="wt-coc-search"
+          />
+
+          <!-- 职业 -->
+          <div v-if="cocTab === 'occupations'" class="wt-coc-list">
+            <article v-for="o in filteredOccupations" :key="o.index" class="wt-coc-card">
+              <div class="wt-row">
+                <strong>{{ o.name }}</strong>
+                <span class="wt-chip">#{{ o.index }}</span>
+                <div class="wt-spacer"></div>
+                <span class="wt-small wt-muted">信用 {{ o.creditText || '—' }}</span>
+              </div>
+              <div class="wt-small"><span class="wt-muted">职业属性：</span>{{ occupationAttr(o) || '请与 KP 商议' }}</div>
+              <div class="wt-small"><span class="wt-muted">本职技能：</span>{{ occupationSkills(o) || '请与 KP 商议' }}</div>
+              <div v-if="o.relations" class="wt-small wt-muted">关系人：{{ o.relations }}</div>
+              <details v-if="o.description" class="wt-small">
+                <summary>职业介绍</summary>
+                <p class="wt-muted" style="white-space: pre-wrap; margin: 6px 0 0">{{ o.description }}</p>
+              </details>
+            </article>
+            <div v-if="!filteredOccupations.length" class="wt-empty-inline">没有匹配的职业</div>
+          </div>
+
+          <!-- 武器 -->
+          <div v-else-if="cocTab === 'weapons'" class="wt-coc-table-wrap">
+            <table class="wt-kv wt-coc-table">
+              <thead>
+                <tr>
+                  <th>武器</th><th>技能</th><th>伤害</th><th>射程</th><th>贯穿</th>
+                  <th>每轮</th><th>装弹</th><th>故障</th><th>时代</th><th>价格</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="w in filteredWeapons" :key="w.name">
+                  <td>{{ w.name }}</td>
+                  <td>{{ w.skill }}</td>
+                  <td><code>{{ w.damage }}</code></td>
+                  <td>{{ w.range }}</td>
+                  <td>{{ w.impale }}</td>
+                  <td>{{ w.attacksPerRound }}</td>
+                  <td>{{ w.ammo }}</td>
+                  <td>{{ w.malfunction }}</td>
+                  <td class="wt-muted">{{ w.eras }}</td>
+                  <td>{{ w.price }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 防具 -->
+          <div v-else-if="cocTab === 'armor'" class="wt-coc-table-wrap">
+            <table class="wt-kv wt-coc-table">
+              <thead>
+                <tr><th>防具</th><th>护甲值</th><th>MOV 惩罚</th><th>覆盖</th><th>抗贯穿</th><th>时代</th><th>价格</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="a in filteredArmor" :key="a.name">
+                  <td>{{ a.name }}</td>
+                  <td>{{ a.protection }}</td>
+                  <td>{{ a.movPenalty }}</td>
+                  <td>{{ a.coverage }}</td>
+                  <td>{{ a.vsPierce }}</td>
+                  <td class="wt-muted">{{ a.eras }}</td>
+                  <td>{{ a.price }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 载具 -->
+          <div v-else-if="cocTab === 'vehicles'" class="wt-coc-table-wrap">
+            <table class="wt-kv wt-coc-table">
+              <thead>
+                <tr><th>载具</th><th>技能</th><th>MOV</th><th>Build</th><th>乘客护甲</th><th>乘客</th><th>时代</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="v in filteredVehicles" :key="v.name">
+                  <td>{{ v.name }}</td>
+                  <td>{{ v.skill }}</td>
+                  <td>{{ v.mov }}</td>
+                  <td>{{ v.build }}</td>
+                  <td>{{ v.passengerArmor }}</td>
+                  <td>{{ v.passengers }}</td>
+                  <td class="wt-muted">{{ v.eras }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 资产物价 -->
+          <div v-else-if="cocTab === 'assets'" class="wt-coc-list">
+            <article v-for="t in cocData.assets" :key="t.title" class="wt-coc-card">
+              <strong>{{ t.title }}</strong>
+              <span class="wt-small wt-muted">（{{ t.currency }}）</span>
+              <table class="wt-kv wt-coc-table" style="margin-top: 8px">
+                <thead>
+                  <tr><th>生活水平</th><th>信用评级</th><th>现金</th><th>其他资产</th><th>消费水平</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="tier in t.tiers" :key="tier.level">
+                    <td>{{ tier.level }}</td>
+                    <td>{{ tier.creditText }}</td>
+                    <td>{{ tier.cash }}</td>
+                    <td>{{ tier.otherAssets }}</td>
+                    <td>{{ tier.spending }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </article>
+          </div>
+
+          <!-- 疯狂表 -->
+          <div v-else-if="cocTab === 'madness'" class="wt-coc-madness">
+            <div class="wt-coc-card">
+              <strong>疯狂发作 · 即时症状</strong>
+              <ol class="wt-small">
+                <li v-for="(t, i) in filteredMadness.immediate" :key="i">{{ t }}</li>
+              </ol>
+            </div>
+            <div class="wt-coc-card">
+              <strong>疯狂发作 · 总结症状</strong>
+              <ol class="wt-small">
+                <li v-for="(t, i) in filteredMadness.summary" :key="i">{{ t }}</li>
+              </ol>
+            </div>
+            <div class="wt-coc-card">
+              <strong>恐惧症（1D100）</strong>
+              <ol class="wt-small">
+                <li v-for="(t, i) in filteredMadness.phobias" :key="i">{{ t }}</li>
+              </ol>
+            </div>
+            <div class="wt-coc-card">
+              <strong>狂躁症（1D100）</strong>
+              <ol class="wt-small">
+                <li v-for="(t, i) in filteredMadness.manias" :key="i">{{ t }}</li>
+              </ol>
+            </div>
+          </div>
+
+          <!-- 属性注释 -->
+          <div v-else-if="cocTab === 'attributes'" class="wt-coc-list">
+            <article v-for="a in cocData.attributeNotes" :key="a.key" class="wt-coc-card">
+              <strong>{{ a.label }}（{{ a.key }}）</strong>
+              <p v-if="a.description" class="wt-small wt-muted">{{ a.description }}</p>
+              <table class="wt-kv wt-coc-table">
+                <tbody>
+                  <tr v-for="(v, i) in a.values" :key="i">
+                    <td class="wt-kv-key">{{ v.value }}</td>
+                    <td class="wt-kv-val">{{ v.text }}</td>
+                  </tr>
+                </tbody>
+              </table>
+              <p v-if="a.high" class="wt-small"><span class="wt-muted">高的话：</span>{{ a.high }}</p>
+              <p v-if="a.low" class="wt-small"><span class="wt-muted">低的话：</span>{{ a.low }}</p>
+              <p v-if="a.remark" class="wt-small wt-muted">{{ a.remark }}</p>
+            </article>
+          </div>
+
+          <!-- 附录 -->
+          <div v-else-if="cocTab === 'reference'" class="wt-coc-list">
+            <!-- eslint-disable-next-line vue/no-v-html -->
+            <article class="wt-coc-card wt-md" v-html="cocQuickHtml"></article>
+            <article v-for="b in cocData.optionalRules" :key="b.title" class="wt-coc-card">
+              <strong>{{ b.title }}</strong>
+              <p class="wt-small" style="white-space: pre-wrap">{{ b.body }}</p>
+            </article>
+            <article v-if="cocData.poisons.length" class="wt-coc-card">
+              <strong>毒剂参考</strong>
+              <table class="wt-kv wt-coc-table">
+                <thead><tr><th>毒剂</th><th>生效时间</th><th>症状</th><th>伤害</th><th>备注</th></tr></thead>
+                <tbody>
+                  <tr v-for="p in cocData.poisons" :key="p.name">
+                    <td>{{ p.name }}</td><td>{{ p.onset }}</td><td>{{ p.symptoms }}</td>
+                    <td>{{ p.damage }}</td><td class="wt-muted">{{ p.note }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </article>
+            <article v-if="cocData.experiencePackages.length" class="wt-coc-card">
+              <strong>可选规则 · 经历包</strong>
+              <table class="wt-kv wt-coc-table">
+                <thead><tr><th>经历包</th><th>SAN 损失</th><th>技能值</th><th>备注</th></tr></thead>
+                <tbody>
+                  <tr v-for="p in cocData.experiencePackages" :key="p.name">
+                    <td>{{ p.name }}</td><td>{{ p.sanLoss }}</td><td>{{ p.skillValue }}</td>
+                    <td class="wt-muted">{{ p.note }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </article>
           </div>
         </section>
       </main>
@@ -1119,5 +1434,84 @@ watch(
 .wt-alert-warn {
   background: rgba(217, 131, 36, 0.14);
   color: #a5651a;
+}
+
+/* ---- COC 资料库 ---- */
+.wt-coc-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 12px 0;
+}
+
+.wt-coc-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid rgba(var(--mdui-color-outline), 0.4);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.wt-coc-tab.active {
+  background: rgba(var(--mdui-color-primary), 0.14);
+  border-color: rgb(var(--mdui-color-primary));
+  color: rgb(var(--mdui-color-primary));
+}
+
+.wt-coc-count {
+  font-size: 11px;
+  opacity: 0.7;
+}
+
+.wt-coc-search {
+  max-width: 380px;
+  margin-bottom: 12px;
+}
+
+.wt-coc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.wt-coc-card {
+  padding: 12px 14px;
+  border: 1px solid rgba(var(--mdui-color-outline), 0.3);
+  border-radius: 12px;
+  background: rgba(var(--mdui-color-surface-container), 0.5);
+}
+
+.wt-coc-table-wrap {
+  overflow-x: auto;
+}
+
+.wt-coc-table {
+  width: 100%;
+  font-size: 13px;
+}
+
+.wt-coc-table th,
+.wt-coc-table td {
+  padding: 6px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.wt-coc-madness {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.wt-coc-madness ol {
+  margin: 6px 0 0;
+  padding-left: 20px;
+  max-height: 360px;
+  overflow-y: auto;
 }
 </style>

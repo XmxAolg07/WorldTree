@@ -1,6 +1,8 @@
 import {
   activeAbilities,
   buildSnapshot,
+  COMBAT_SKILLS,
+  difficultyTarget,
   effectiveSheet,
   emptyEventState,
   getRulePack,
@@ -13,6 +15,7 @@ import {
   resetUsesFor,
   sanCheck,
   shortId,
+  spendLuckToSucceed,
   splitMeta,
   stripMetaStreaming,
   useAbility as applyAbilityUse,
@@ -27,7 +30,10 @@ import {
   type Message,
   type MessageMeta,
   type PartyMember,
+  type PendingCheckState,
+  type PendingLoreHit,
   type RulePack,
+  type SanCheckOutcome,
   type ScriptChoice,
   type Session,
   type SessionState,
@@ -57,8 +63,7 @@ import {
 
 export interface PlayContext {
   world: World;
-  session: Session;
-  script: StoryScript | null;
+  session: Session;  script: StoryScript | null;
 }
 
 export function loadContext(sessionId: string): PlayContext {
@@ -182,6 +187,37 @@ async function repairMetaWithModel(rawTail: string, config: ReturnType<typeof ge
 /* 主推演                                                              */
 /* ------------------------------------------------------------------ */
 
+/**
+ * 把理智检定结果写回状态（任务 6）。
+ *
+ * - SAN 用规则包声明的资源键，不硬写 sheet.san；
+ * - SAN 上限 = 99 − 神话；
+ * - 疯狂/恐惧症/躁狂症同时进状态标签与 `state.sanity` 结构化记录，
+ *   提示词与前端都能读到。
+ */
+function applySanOutcome(state: SessionState, pack: RulePack, out: SanCheckOutcome): SessionState {
+  if (!state.sheet) return state;
+  const sanKey = pack.sanityResource || 'san';
+  const conditions = [...state.sheet.conditions];
+  if (out.bout) conditions.push(`临时疯狂：${out.bout}`);
+  if (out.summaryBout) conditions.push(`不定性疯狂：${out.summaryBout}`);
+  else if (out.indefiniteInsane) conditions.push('不定性疯狂');
+  if (out.phobia) conditions.push(`恐惧症：${out.phobia}`);
+  if (out.mania) conditions.push(`躁狂症：${out.mania}`);
+  if (out.permanentInsane) conditions.push('永久疯狂');
+  const sheet = {
+    ...withResource({ ...state.sheet, conditions: [...new Set(conditions)] }, sanKey, out.sanAfter),
+    sanMax: out.sanMax,
+  };
+  return { ...state, sheet, sanity: out.sanity };
+}
+
+/** 一天 = 24 回合（不用真实时间，保证可复现） */
+function sanityDayKey(state: SessionState): number {
+  const turns = Number(state.events?.turns ?? 0);
+  return Math.floor(Math.max(0, turns) / 24);
+}
+
 export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): AsyncGenerator<StreamEvent> {
   const { world, session, script } = loadContext(req.sessionId);
   const config = getLlmConfig();
@@ -207,23 +243,42 @@ export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): Asy
   const history = messageRepo.list(session.id);
   const assistantId = shortId('msg');
 
-  // 记录玩家输入
-  messageRepo.append({
-    id: shortId('msg'),
-    sessionId: session.id,
-    role: 'user',
-    content: req.content || '（继续）',
-    meta: { memberId: actingMember?.id, ...(req.privateTo ? { pov: req.privateTo } : {}) },
-    createdAt: Date.now(),
-  });
+  /** 本回合是否从「失败暂停」的 pendingCheck 续跑 */
+  const resuming = !!req.resume && !!session.state.pendingCheck;
+  const pendingResume = resuming ? session.state.pendingCheck! : undefined;
 
-  yield { type: 'start', sessionId: session.id, messageId: assistantId };
+  // A 阶段（正常起手）先落玩家消息；续跑时玩家的话已经落过了
+  if (!resuming) {
+    messageRepo.append({
+      id: shortId('msg'),
+      sessionId: session.id,
+      role: 'user',
+      content: req.content || '（继续）',
+      meta: { memberId: actingMember?.id, ...(req.privateTo ? { pov: req.privateTo } : {}) },
+      createdAt: Date.now(),
+    });
+    yield { type: 'start', sessionId: session.id, messageId: assistantId };
+  }
 
   // 本回合种子：会话种子 + 已发生的回合数，保证「同一存档点重演结果不变」。
-  // 早先这里掺了 Date.now()，导致同一条世界线两次同样的输入掷出不同点数，
-  // 分叉重演也就复现不了 —— 已有事件记录里的 roll 会跟状态对不上。
-  const seed = (session.state.seed ?? session.createdAt) + (session.state.events?.turns ?? 0) * 7919;
-  const rng = makeRng(seed);
+  // 续跑时复用 A 阶段存下的种子，并把已经消耗过的 rng 次数快进掉，
+  // 这样 B 阶段掷出的点数与「没有暂停时」完全一致。
+  const seed = resuming
+    ? pendingResume!.seed
+    : (session.state.seed ?? session.createdAt) + (session.state.events?.turns ?? 0) * 7919;
+  const rngBase = makeRng(seed);
+  let rngCalls = 0;
+  const rng = () => {
+    rngCalls++;
+    return rngBase();
+  };
+  if (resuming) {
+    const skip = Math.max(0, pendingResume!.rngCalls);
+    for (let i = 0; i < skip; i++) {
+      rngBase();
+      rngCalls++;
+    }
+  }
 
   let state: SessionState = {
     ...session.state,
@@ -235,12 +290,39 @@ export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): Asy
     state = { ...state, sheet: actingMember.sheet };
   }
 
-  /* ---------- 1. 剧本节点推进 ---------- */
+  /* ---- 前半段（步骤 1–5）的产物：续跑时直接从 pendingCheck 恢复 ---- */
   let nodeDirective: string | undefined;
   let scriptedChoices: ScriptChoice[] | undefined;
   let scriptedNodeId = state.nodeId;
   let isEnding = false;
   let endingTitle: string | undefined;
+  let justReachedEnding = false;
+  let pickedChoice: ScriptChoice | undefined;
+  let usedAbility: CharacterAbility | null = null;
+  let firedEvents: EventFireRecord[] = [];
+  let checks: CheckResult[] = [];
+  let rolls: DiceRoll[] = [];
+  let rollText: string | undefined;
+  let checkBlocked = false;
+  let plotDrift = 0;
+  let plotMotifs: string[] | undefined;
+  let plotNodeTitle: string | undefined;
+  let plotTargetId: string | undefined;
+  let loreHits: LoreHit[] = [];
+
+  // 世界规则与意图：续跑时也可以由输入稳定重算
+  const worldRules = world.rules ?? {};
+  const autoCheckOn = worldRules.autoCheck !== false && pack.autoCheck;
+  const failForward = worldRules.failForward ?? pack.failForward;
+  const intent = parseIntent(req.content, pack);
+
+  /** 剧本级全局事件；节点内嵌事件由 eventsOfNode 现取 */
+  const allEvents: GameEvent[] = [...(script?.events ?? [])];
+
+  const sanResults: NonNullable<MessageMeta['sanCheck']>[] = [];
+
+  /* ---------- 1. 剧本节点推进 ---------- */
+  if (!resuming) {
   /**
    * 本回合是否**刚刚**走进结局节点。
    *
@@ -248,11 +330,8 @@ export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): Asy
    * 而「结局刚刚发生」只应该成立一次 —— 用它来决定要不要生成存档、
    * 要不要弹提示、要不要让玩家做「收尾 / 尾声」的选择。
    */
-  let justReachedEnding = false;
   /** 结局节点 id（跨回合记住，供后续判断是否停在结局里） */
   const previousNodeId = state.nodeId;
-  /** 玩家本回合选中的剧本选项（用于后续检定） */
-  let pickedChoice: ScriptChoice | undefined;
 
   if (script) {
     const currentNode = state.nodeId ? findNode(script, state.nodeId) : undefined;
@@ -312,16 +391,9 @@ export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): Asy
     }
   }
   /* ---------- 2. 意图推断 ---------- */
-  // 世界规则可以关掉自动检定：pack.autoCheck 是「规则包支持」，world.rules.autoCheck
-  // 是「这个世界的作者要不要」。两者都为真才自动掷。
-  const worldRules = world.rules ?? {};
-  const autoCheckOn = worldRules.autoCheck !== false && pack.autoCheck;
-  // 世界的 failForward 覆盖规则包默认：作者可以在某个世界里开「失败也推进」
-  const failForward = worldRules.failForward ?? pack.failForward;
-  const intent = parseIntent(req.content, pack);
+  // 世界规则与 intent 已在上面统一算好（续跑也要用）
 
   /* ---------- 2.5 能力使用 ---------- */
-  let usedAbility: CharacterAbility | null = null;
   if (req.useAbility) {
     const ability = abilities.find((a) => a.id === req.useAbility || a.name === req.useAbility);
     if (!ability) {
@@ -345,8 +417,6 @@ export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): Asy
   }
 
   /* ---------- 3. 事件判定（进入节点 / 回合开始 / 玩家行动） ---------- */
-  /** 剧本级全局事件；节点内嵌事件由 eventsOfNode 现取 */
-  const allEvents: GameEvent[] = [...(script?.events ?? [])];
 
   /** 收集某节点上的内嵌事件 */
   const eventsOfNode = (nodeId?: string): GameEvent[] => {
@@ -355,8 +425,6 @@ export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): Asy
     if (!node) return [];
     return (node.events ?? []).map((ev) => ({ ...ev, scope: 'node', nodeId: node.id }));
   };
-
-  const firedEvents: EventFireRecord[] = [];
 
   /** 触发某节点的 enter_node 事件 */
   const fireNodeEnter = (nodeId: string | undefined) => {
@@ -429,15 +497,13 @@ export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): Asy
   // 只有「玩家这一手把节点推进了」才算回到主线。模型本回合写的 goto 不会
   // 立刻改节点，它要等玩家点那个选项才生效，所以这里只看节点有没有变。
   const advancedThisTurn = !script || scriptedNodeId !== session.state.nodeId;
-  const plotDrift = advancedThisTurn ? 0 : (session.state.plotDrift ?? 0) + 1;
-  const plotNodeTitle = script && scriptedNodeId ? findNode(script, scriptedNodeId)?.title : undefined;
-  const plotTargetId = scriptedChoices?.find((c) => c.next)?.next;
+  plotDrift = advancedThisTurn ? 0 : (session.state.plotDrift ?? 0) + 1;
+  plotNodeTitle = script && scriptedNodeId ? findNode(script, scriptedNodeId)?.title : undefined;
+  plotTargetId = scriptedChoices?.find((c) => c.next)?.next;
   // 偏离时把这一回合当「额外回合」：抽两个母题给模型当素材，而不是硬拉回主线
-  const plotMotifs =
-    plotDrift > 0 ? shuffleTake(PLOT_MOTIFS, 3, rng) : undefined;
+  plotMotifs = plotDrift > 0 ? shuffleTake(PLOT_MOTIFS, 3, rng) : undefined;
 
   /* ---------- 3.5 理智检定 ---------- */
-  const sanResults: NonNullable<MessageMeta['sanCheck']>[] = [];
   const rollForSan = (skill: string, target: number, difficulty: CheckDifficulty = 'regular') =>
     performCheck({ skill, target, difficulty, rng, pack });
 
@@ -449,28 +515,27 @@ export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): Asy
   for (const record of firedEvents) {
     const spec = findEventById(record.eventId)?.sanCheck;
     if (!spec || !state.sheet || !pack.sanity) continue;
-    const out = sanCheck(state.sheet, { successLoss: spec.successLoss, failLoss: spec.failLoss }, pack, rng, rollForSan);
+    const out = sanCheck(
+      state.sheet,
+      { successLoss: spec.successLoss, failLoss: spec.failLoss },
+      pack,
+      rng,
+      rollForSan,
+      { sanity: state.sanity, dayKey: sanityDayKey(state) },
+    );
     // SAN 的存储键由规则书决定（默认 'san'），不能硬写 sheet.san
-    const sanKey = pack.sanityResource || 'san';
-    state = {
-      ...state,
-      sheet: withResource(
-        {
-          ...state.sheet,
-          conditions: out.bout
-            ? [...new Set([...state.sheet.conditions, `临时疯狂：${out.bout}`])]
-            : [...state.sheet.conditions],
-        },
-        sanKey,
-        out.sanAfter,
-      ),
-    };
+    state = applySanOutcome(state, pack, out);
     sanResults.push({
       expression: out.expression,
       loss: out.loss,
       sanAfter: out.sanAfter,
       temporaryInsane: out.temporaryInsane,
       bout: out.bout,
+      indefiniteInsane: out.indefiniteInsane,
+      summaryBout: out.summaryBout,
+      phobia: out.phobia,
+      mania: out.mania,
+      mythosArmor: out.mythosArmor,
       permanentInsane: out.permanentInsane,
       detail: out.detail,
     });
@@ -488,15 +553,16 @@ export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): Asy
     cooldowns: state.lore?.cooldowns,
     sticky: state.lore?.sticky,
   });
-  const loreHits: LoreHit[] = loreScan.hits;
+  const loreHitsArr: LoreHit[] = loreScan.hits;
+  loreHits = loreHitsArr;
   state = { ...state, lore: { cooldowns: loreScan.cooldowns, sticky: loreScan.sticky } };
 
   /* ---------- 5. 检定 ---------- */
-  const checks: CheckResult[] = [];
-  const rolls: DiceRoll[] = [];
-  let rollText: string | undefined;
+  checks = [];
+  rolls = [];
+  rollText = undefined;
   /** 本回合有检定失败且不允许失败推进：模型必须写出代价，不能写成成功 */
-  let checkBlocked = false;
+  checkBlocked = false;
 
   if (req.intent === 'roll' && req.roll) {
     if (req.roll.skill) {
@@ -543,6 +609,99 @@ export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): Asy
       if (bundle.blocked) checkBlocked = true;
     }
     if (checks.length) yield { type: 'checks', checks };
+  }
+
+  /* ---------- 5.5 失败暂停：孤注一掷 / 幸运改判 / 接受失败（任务 2） ---------- */
+  const checkCfg = pack.checkPrompt;
+  if (checkCfg?.onFail === 'pause' && checks.length) {
+    const failedIndex = checks.findIndex((c) => !c.success && !c.pushed && !c.luckSpent);
+    if (failedIndex >= 0) {
+      const failed = checks[failedIndex];
+      const isCombat =
+        COMBAT_SKILLS.includes(failed.skill as (typeof COMBAT_SKILLS)[number]) ||
+        ['格斗', '射击', '闪避'].some((k) => failed.skill.includes(k));
+      const isSanity = failed.skill === '理智';
+      const luckAvailable = state.sheet ? (state.sheet.luck ?? state.sheet.attributes.LUCK ?? 0) : 0;
+      const threshold = difficultyTarget(failed.target, failed.difficulty);
+      const luckCost = Math.max(0, failed.roll - threshold);
+      const canLuck =
+        checkCfg.luck !== false &&
+        pack.luckSpend &&
+        failed.outcome !== 'fumble' &&
+        !failed.pushed &&
+        luckCost > 0 &&
+        luckCost <= luckAvailable;
+      const canPush =
+        checkCfg.push !== false &&
+        pack.pushedRolls &&
+        !failed.pushed &&
+        !failed.luckSpent &&
+        (!isCombat || !!checkCfg.allowPushCombat) &&
+        (!isSanity || !!checkCfg.allowPushSanity);
+
+      // 暗骰默认不弹（任务 5）：除非规则包显式 promptSecret
+      if (failed.hidden && !checkCfg.promptSecret) {
+        // 暗骰失败照常继续，只是不给玩家看点数
+      } else if (canPush || canLuck) {
+        const prompt: PendingCheckState = {
+          check: failed,
+          checkIndex: failedIndex,
+          checks,
+          rolls,
+          rollText,
+          checkBlocked,
+          firedEvents,
+          loreHits: loreHits as unknown as PendingLoreHit[],
+          plotDrift,
+          plotMotifs,
+          nodeId: scriptedNodeId,
+          nodeDirective,
+          scriptedChoices,
+          isEnding,
+          endingTitle,
+          intent: req.intent,
+          content: req.content,
+          memberId: actingMember?.id ?? null,
+          useAbility: req.useAbility,
+          seed,
+          rngCalls,
+          turn: state.events.turns,
+          options: { push: canPush, luck: canLuck, luckCost },
+        };
+        state = { ...state, pendingCheck: prompt };
+        sessionRepo.updateState(session.id, state);
+        yield { type: 'checkPrompt', prompt };
+        return;
+      }
+    }
+  }
+
+  /* A 阶段到此结束。续跑时把前半段的产物从 pendingCheck 恢复出来 */
+  } else {
+    const p = pendingResume!;
+    nodeDirective = p.nodeDirective;
+    scriptedChoices = p.scriptedChoices;
+    scriptedNodeId = p.nodeId;
+    isEnding = p.isEnding;
+    endingTitle = p.endingTitle;
+    justReachedEnding = false;
+    usedAbility = p.useAbility
+      ? abilities.find((a) => a.id === p.useAbility || a.name === p.useAbility) ?? null
+      : null;
+    firedEvents = p.firedEvents;
+    checks = p.checks;
+    rolls = p.rolls;
+    rollText = p.rollText;
+    checkBlocked = p.checkBlocked;
+    plotDrift = p.plotDrift;
+    plotMotifs = p.plotMotifs;
+    plotNodeTitle = script && scriptedNodeId ? findNode(script, scriptedNodeId)?.title : undefined;
+    plotTargetId = scriptedChoices?.find((c) => c.next)?.next;
+    loreHits = p.loreHits as unknown as LoreHit[];
+    // 暂停标记已经用掉，不能带进快照
+    const { pendingCheck: _consumed, ...rest } = state;
+    state = { ...rest, events: rest.events ?? emptyEventState() };
+    if (actingMember?.sheet) state = { ...state, sheet: actingMember.sheet };
   }
 
   /* ---------- 6. 事件（回合结束前、叙事前） ---------- */
@@ -706,27 +865,20 @@ export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): Asy
       pack,
       rng,
       (skill, target) => performCheck({ skill, target, difficulty: 'regular', rng, pack }),
+      { sanity: state.sanity, dayKey: sanityDayKey(state) },
     );
-    const sanKey = pack.sanityResource || 'san';
-    state = {
-      ...state,
-      sheet: withResource(
-        {
-          ...state.sheet,
-          conditions: out.bout
-            ? [...new Set([...state.sheet.conditions, `临时疯狂：${out.bout}`])]
-            : [...state.sheet.conditions],
-        },
-        sanKey,
-        out.sanAfter,
-      ),
-    };
+    state = applySanOutcome(state, pack, out);
     sanResults.push({
       expression: out.expression,
       loss: out.loss,
       sanAfter: out.sanAfter,
       temporaryInsane: out.temporaryInsane,
       bout: out.bout,
+      indefiniteInsane: out.indefiniteInsane,
+      summaryBout: out.summaryBout,
+      phobia: out.phobia,
+      mania: out.mania,
+      mythosArmor: out.mythosArmor,
       permanentInsane: out.permanentInsane,
       detail: out.detail,
     });
@@ -931,6 +1083,84 @@ export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): Asy
 
   const updatedSession = sessionRepo.get(session.id)!;
   yield { type: 'done', message: assistantMessage, session: updatedSession };
+}
+
+/**
+ * 失败暂停的 B 阶段（任务 2）。
+ *
+ * 只在内存里应用玩家选择，然后把 pendingCheck 更新后交回 runTurn 续跑；
+ * 前半段（事件 / 世界书 / 检定）不会再跑一遍。
+ */
+export async function* resumeTurn(req: ChatRequest, abortSignal?: AbortSignal): AsyncGenerator<StreamEvent> {
+  const { world, session } = loadContext(req.sessionId);
+  const pending = session.state.pendingCheck;
+  if (!pending) {
+    yield { type: 'error', message: '这条世界线没有待决的检定（可能已经处理过）' };
+    return;
+  }
+  const pack = getRulePack(session.state.rulePackId ?? world.rulePackId);
+
+  // 精确重建 A 阶段停下的 rng 位置
+  const rngBase = makeRng(pending.seed);
+  let rngCalls = 0;
+  for (let i = 0; i < Math.max(0, pending.rngCalls); i++) {
+    rngBase();
+    rngCalls++;
+  }
+  const rng = () => {
+    rngCalls++;
+    return rngBase();
+  };
+
+  let check = pending.check;
+  let state: SessionState = { ...session.state };
+
+  if (req.decision === 'push' && pending.options.push) {
+    const pushed = performCheck({
+      skill: check.skill,
+      target: check.target,
+      difficulty: check.difficulty,
+      bonus: check.bonus,
+      rng,
+      pack,
+    });
+    check = pushed.success
+      ? { ...pushed, pushed: true, detail: `${pushed.detail}（孤注一掷）` }
+      : {
+          ...pushed,
+          pushed: true,
+          outcome: 'fumble',
+          success: false,
+          label: '大失败',
+          detail: `${pushed.detail}（孤注一掷再次失败 → 大失败）`,
+        };
+  } else if (req.decision === 'luck' && pending.options.luck && state.sheet) {
+    const available = state.sheet.luck ?? state.sheet.attributes.LUCK ?? 0;
+    const luck = spendLuckToSucceed(check, available);
+    if (luck) {
+      check = luck.check;
+      state = applyScriptEffect(state, { luckDelta: -luck.spent });
+    }
+  }
+
+  const failForward = world.rules?.failForward ?? pack.failForward;
+  const checks = [...pending.checks];
+  checks[pending.checkIndex] = check;
+  const next: PendingCheckState = {
+    ...pending,
+    check,
+    checks,
+    checkBlocked: !check.success && !failForward,
+    rollText: `${check.skill}：${check.detail} → ${check.label}`,
+    rngCalls,
+  };
+  state = { ...state, pendingCheck: next };
+  sessionRepo.updateState(session.id, state);
+
+  yield* runTurn(
+    { ...req, resume: true, content: pending.content, intent: pending.intent },
+    abortSignal,
+  );
 }
 
 /* ------------------------------------------------------------------ */

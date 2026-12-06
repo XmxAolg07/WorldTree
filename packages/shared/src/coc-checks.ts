@@ -12,7 +12,9 @@
  */
 
 import { rollDelta, rollDie, type Rng } from './dice.js';
-import { resourceMax, resourceValue } from './sheet.js';
+import { damageBonusExpr } from './coc-derived.js';
+import { COC_MADNESS } from './coc-data.js';
+import { mythosValue, resourceMax, resourceValue } from './sheet.js';
 import type {
   CheckDifficulty,
   CheckOutcome,
@@ -21,6 +23,7 @@ import type {
   CombatState,
   Combatant,
   RulePack,
+  SanityState,
 } from './types.js';
 
 /* ------------------------------------------------------------------ */
@@ -64,32 +67,54 @@ export interface SanCheckOutcome {
   expression: string;
   /** 是否陷入临时疯狂 */
   temporaryInsane: boolean;
-  /** 疯狂发作的表现 */
+  /** 疯狂发作的表现（即时症状） */
   bout?: string;
+  /** 是否触发不定性疯狂（一天累计损失 ≥ 当前 SAN 的 1/5） */
+  indefiniteInsane: boolean;
+  /** 不定性疯狂的总结症状 */
+  summaryBout?: string;
+  /** 本次发作新增的恐惧症 / 躁狂症 */
+  phobia?: string;
+  mania?: string;
+  /** 精神固化是否生效（SAN < 神话，损失减半） */
+  mythosArmor: boolean;
   /** 是否永久疯狂（SAN 归零） */
   permanentInsane: boolean;
   /** 新的理智值 */
   sanAfter: number;
+  /** SAN 上限（99 − 神话） */
+  sanMax: number;
+  /** 当天累计损失 */
+  todayLoss: number;
+  /** 结算后的理智状态（可直接写回 state.sanity） */
+  sanity: SanityState;
   detail: string;
 }
 
-const BOUTS = [
-  '失忆：醒来时不知道自己刚才做了什么。',
-  '假性残疾：坚信自己失明或失去了一条腿。',
-  '暴力倾向：对最近的活物产生无法抑制的攻击冲动。',
-  '偏执：认定在场的每个人都是同谋。',
-  '重要之人：把眼前的人认成自己失去的那个。',
-  '昏厥：当场失去意识。',
-  '恐慌逃窜：不顾一切地远离，直到再也跑不动。',
-  '歇斯底里：大笑、大哭，或两者交替。',
-  '恐惧症：从此对某个具体的事物产生病态恐惧。',
-  '狂热：对某个符号或存在产生近乎宗教的皈依感。',
-];
+export interface SanCheckOptions {
+  /** 上一条理智状态；老存档没有就传 undefined */
+  sanity?: SanityState;
+  /** 由回合数折算的「第几天」；跨天重置当日损失 */
+  dayKey?: number;
+  /** 克苏鲁神话技能值；省略时从面板读 */
+  mythos?: number;
+}
+
+const EMPTY_SANITY: SanityState = { todayLoss: 0, dayKey: 0, bouts: [], phobias: [], manias: [] };
+
+/** 疯狂即时症状（来自 coc-data 的疯狂表） */
+const BOUTS = COC_MADNESS.immediate;
+/** 疯狂总结症状 */
+const SUMMARY_BOUTS = COC_MADNESS.summary;
 
 /**
  * 理智检定：以当前 SAN 为目标掷骰。
+ *
  * 失败按 failLoss 扣，成功按 successLoss 扣（COC7 里是「1/1d10」这种写法）。
- * 单次损失 ≥5 → 临时疯狂（INT 检定失败才发作）。
+ * 单次损失 ≥5 → 临时疯狂（INT 检定成功才发作）。
+ * 一天累计损失 ≥ 当前 SAN 的 1/5 → 不定性疯狂（任务 6）。
+ * 精神固化（`pack.mythosArmor`）：SAN < 克苏鲁神话时损失减半。
+ * SAN 上限 = 99 − 神话。
  *
  * SAN 用哪个资源、疯狂判定用哪个属性，都由规则包声明：
  *  - `sanityResource`（默认 'san'）
@@ -102,11 +127,11 @@ export function sanCheck(
   pack: RulePack,
   rng: Rng,
   rollSkill: (skill: string, target: number, difficulty?: CheckDifficulty) => CheckResult,
+  options: SanCheckOptions = {},
 ): SanCheckOutcome {
   const sanKey = pack.sanityResource || 'san';
-  const sanCur = resourceValue(sheet, sanKey);
-  const sanCap = resourceMax(sheet, sanKey) || sanCur;
-  const target = Math.max(1, Math.min(99, sanCur));
+  const sanBefore = resourceValue(sheet, sanKey);
+  const target = Math.max(1, Math.min(99, sanBefore));
   const check = rollSkill('理智', target, 'regular');
 
   const failExpr = spec.failLoss || '1d6';
@@ -114,10 +139,25 @@ export function sanCheck(
   const expression = `${successExpr}/${failExpr}`;
 
   const lossExpr = check.success ? successExpr : failExpr;
-  const loss = lossExpr === '0' || !lossExpr ? 0 : Math.max(0, rollDelta(lossExpr, rng));
+  let loss = lossExpr === '0' || !lossExpr ? 0 : Math.max(0, rollDelta(lossExpr, rng));
 
-  const sanAfter = Math.max(0, sanCur - loss);
+  const mythos = options.mythos ?? mythosValue(sheet);
+  // 精神固化：SAN 低于神话时损失减半（向下取整）
+  const armorApplied = !!pack.mythosArmor && sanBefore < mythos && loss > 0;
+  if (armorApplied) loss = Math.floor(loss / 2);
+
+  const sanMax = Math.max(0, 99 - mythos);
+  const sanAfter = Math.min(sanMax, Math.max(0, sanBefore - loss));
   const temporaryInsane = loss >= 5 && pack.sanity;
+
+  // ---- 理智状态：跨天重置当日损失，累计判定不定性疯狂 ----
+  const prev = options.sanity ?? EMPTY_SANITY;
+  const dayKey = options.dayKey ?? prev.dayKey ?? 0;
+  const sameDay = prev.dayKey === dayKey;
+  const todayLoss = (sameDay ? prev.todayLoss : 0) + loss;
+  const indefiniteThreshold = Math.max(1, Math.ceil(Math.max(1, sanBefore) / 5));
+  const newlyIndefinite = pack.sanity && todayLoss >= indefiniteThreshold;
+  const indefinite = !!prev.indefinite || newlyIndefinite;
 
   let bout: string | undefined;
   if (temporaryInsane) {
@@ -125,14 +165,41 @@ export function sanCheck(
     const boutKey = pack.sanityBoutAttribute || 'INT';
     const intTarget = sheet.attributes[boutKey] ?? sheet.attributes[boutKey.toUpperCase()] ?? 50;
     const intCheck = rollSkill('智力', intTarget, 'regular');
-    if (intCheck.success) bout = BOUTS[rollDie(BOUTS.length, rng) - 1];
+    if (intCheck.success && BOUTS.length) bout = BOUTS[rollDie(BOUTS.length, rng) - 1];
   }
 
+  // 不定性疯狂发作：抽一条「总结症状」
+  let summaryBout: string | undefined;
+  if (newlyIndefinite && SUMMARY_BOUTS.length) {
+    summaryBout = SUMMARY_BOUTS[rollDie(SUMMARY_BOUTS.length, rng) - 1];
+  }
+
+  // 恐惧 / 躁狂发作时，从 100 条症状表里抽一条结构化记录
+  let phobia: string | undefined;
+  let mania: string | undefined;
+  const triggerText = `${bout ?? ''}${summaryBout ?? ''}`;
+  if (triggerText.includes('恐惧') && COC_MADNESS.phobias.length) {
+    phobia = COC_MADNESS.phobias[rollDie(COC_MADNESS.phobias.length, rng) - 1];
+  }
+  if (triggerText.includes('躁狂') && COC_MADNESS.manias.length) {
+    mania = COC_MADNESS.manias[rollDie(COC_MADNESS.manias.length, rng) - 1];
+  }
+
+  const sanity: SanityState = {
+    todayLoss,
+    dayKey,
+    indefinite: indefinite || undefined,
+    bouts: [...prev.bouts, ...(bout ? [bout] : []), ...(summaryBout ? [summaryBout] : [])].slice(-20),
+    phobias: phobia ? [...prev.phobias, phobia] : [...prev.phobias],
+    manias: mania ? [...prev.manias, mania] : [...prev.manias],
+  };
+
   const permanentInsane = sanAfter <= 0;
-  void sanCap;
 
   const bits = [`理智检定 ${check.roll}/${target}`, check.label, `失去 ${loss} 点理智`];
+  if (armorApplied) bits.push(`精神固化（SAN ${sanBefore} < 神话 ${mythos}，损失减半）`);
   if (temporaryInsane) bits.push(bout ? `临时疯狂：${bout}` : '临时疯狂（未发作）');
+  if (newlyIndefinite) bits.push(`不定性疯狂：当日累计 ${todayLoss} ≥ ${indefiniteThreshold}`);
   if (permanentInsane) bits.push('永久疯狂');
 
   return {
@@ -141,8 +208,16 @@ export function sanCheck(
     expression,
     temporaryInsane,
     bout,
+    indefiniteInsane: newlyIndefinite,
+    summaryBout,
+    phobia,
+    mania,
+    mythosArmor: armorApplied,
     permanentInsane,
     sanAfter,
+    sanMax,
+    todayLoss,
+    sanity,
     detail: bits.join('，'),
   };
 }
@@ -208,15 +283,9 @@ export function opposedCheck(
 /* 战斗                                                                */
 /* ------------------------------------------------------------------ */
 
-/** 伤害加值：按 STR+SIZ 查表 */
+/** 伤害加值：按 STR+SIZ 查表（完整表在 coc-derived.ts，含 205+/285+/365+） */
 export function damageBonus(str: number, siz: number): string {
-  const total = str + siz;
-  if (total <= 64) return '-2';
-  if (total <= 84) return '-1';
-  if (total <= 124) return '0';
-  if (total <= 164) return '1d4';
-  if (total <= 204) return '1d6';
-  return '2d6';
+  return damageBonusExpr(str, siz);
 }
 
 export interface Weapon {
@@ -563,4 +632,76 @@ export function skillValueOf(sheet: CocSheet | undefined, skill: string): number
   if (typeof sheet.attributes[skill] === 'number') return sheet.attributes[skill];
   const key = Object.keys(sheet.attributes).find((k) => k.toUpperCase() === skill.toUpperCase());
   return key ? sheet.attributes[key] : null;
+}
+
+/* ------------------------------------------------------------------ */
+/* 精神分析治疗（任务 6）                                                */
+/* ------------------------------------------------------------------ */
+
+export interface TherapyResult {
+  /** 本月治疗是否成功 */
+  success: boolean;
+  roll: number;
+  threshold: number;
+  /** 回复的 SAN */
+  sanGain: number;
+  /** 是否脱离不定性疯狂 */
+  recovered: boolean;
+  sanity: SanityState;
+  detail: string;
+}
+
+/**
+ * 每月一次的精神分析 / 收容治疗。
+ *
+ * 私人或家庭护理（默认）：1D100 ≤ 95（或 ≤ 精神分析技能）成功，回复 1D3 SAN，
+ * 随后做一次意志检定，成功则脱离不定性疯狂。
+ * 收容机构：1D100 ≤ 50 成功，回复 3 点 SAN，同样要过意志检定。
+ *
+ * 纯函数：不读真实时间，`month` 由调用方在回合/场景里推进。
+ */
+export function psychoanalysisTherapy(input: {
+  sanity: SanityState;
+  sheet: CocSheet;
+  rng: Rng;
+  rollSkill: (skill: string, target: number, difficulty?: CheckDifficulty) => CheckResult;
+  institution?: boolean;
+  /** 精神分析技能值；省略时从面板读 */
+  skillValue?: number;
+}): TherapyResult {
+  const { sanity, sheet, rng } = input;
+  const institution = !!input.institution;
+  const skill =
+    input.skillValue ??
+    skillValueOf(sheet, '精神分析') ??
+    0;
+  let threshold = institution ? 50 : 95;
+  if (!institution && skill > threshold) threshold = Math.min(99, skill);
+
+  const roll = rollDie(100, rng);
+  const success = roll <= threshold;
+  let sanGain = 0;
+  let recovered = false;
+
+  if (success) {
+    sanGain = institution ? 3 : rollDie(3, rng);
+    const pow = sheet.attributes.POW ?? 50;
+    const will = input.rollSkill('意志', pow, 'regular');
+    recovered = will.success;
+  }
+
+  const next: SanityState = {
+    ...sanity,
+    todayLoss: sanity.todayLoss,
+    bouts: [...sanity.bouts],
+    phobias: [...sanity.phobias],
+    manias: [...sanity.manias],
+    indefinite: recovered ? undefined : sanity.indefinite,
+  };
+
+  const detail = success
+    ? `治疗检定 ${roll}/${threshold} 成功，回复 ${sanGain} 点 SAN${recovered ? '，脱离不定性疯狂' : '，仍需继续治疗'}`
+    : `治疗检定 ${roll}/${threshold} 失败，本月没有进展`;
+
+  return { success, roll, threshold, sanGain, recovered, sanity: next, detail };
 }

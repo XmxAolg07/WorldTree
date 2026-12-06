@@ -369,7 +369,7 @@ export function runCheck(
     }
   }
 
-  // 孤注一掷：失败后重掷（代价由叙事承担）
+  // 孤注一掷：失败后重掷。规则（任务 2）：重掷一旦再次失败，按大失败处理。
   if (options.push && pack.pushedRolls && !check.success && !check.pushed) {
     const pushed = performCheck({
       skill: req.skill,
@@ -379,12 +379,29 @@ export function runCheck(
       rng,
       pack,
     });
-    check = { ...pushed, pushed: true, detail: `${pushed.detail}（孤注一掷）` };
+    check = pushed.success
+      ? { ...pushed, pushed: true, detail: `${pushed.detail}（孤注一掷）` }
+      : {
+          ...pushed,
+          pushed: true,
+          outcome: 'fumble',
+          success: false,
+          label: '大失败',
+          detail: `${pushed.detail}（孤注一掷再次失败 → 大失败）`,
+        };
   }
 
   // 失败是否「卡住」剧情：规则包说失败也推进，或这个世界的作者这么要求
   const failForward = options.failForward ?? pack.failForward;
   const blocked = !check.success && !failForward;
+
+  // 暗骰（任务 5）：技能自身声明优先，否则看规则包的 secretSkills
+  const sheetSkill = state.sheet?.skills.find((s) => s.name === req.skill);
+  const hidden =
+    sheetSkill?.visibility === 'secret' ||
+    (sheetSkill?.visibility !== 'open' && (pack.secretSkills ?? []).includes(req.skill));
+  if (hidden) check = { ...check, hidden: true };
+
   return { check, state: next, blocked };
 }
 

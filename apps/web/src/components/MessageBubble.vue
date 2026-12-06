@@ -121,6 +121,22 @@ const timeText = computed(() =>
           <div v-if="message.meta.sanCheck.bout" class="wt-roll-detail wt-small" style="color: rgb(var(--mdui-color-error))">
             疯狂发作：{{ message.meta.sanCheck.bout }}
           </div>
+          <div
+            v-if="message.meta.sanCheck.indefiniteInsane"
+            class="wt-roll-detail wt-small"
+            style="color: rgb(var(--mdui-color-error))"
+          >
+            不定性疯狂{{ message.meta.sanCheck.summaryBout ? `：${message.meta.sanCheck.summaryBout}` : '' }}
+          </div>
+          <div v-if="message.meta.sanCheck.phobia" class="wt-roll-detail wt-small" style="color: rgb(var(--mdui-color-error))">
+            新增恐惧症：{{ message.meta.sanCheck.phobia }}
+          </div>
+          <div v-if="message.meta.sanCheck.mania" class="wt-roll-detail wt-small" style="color: rgb(var(--mdui-color-error))">
+            新增躁狂症：{{ message.meta.sanCheck.mania }}
+          </div>
+          <div v-if="message.meta.sanCheck.mythosArmor" class="wt-roll-detail wt-small wt-muted">
+            精神固化：损失减半
+          </div>
           <div v-if="message.meta.sanCheck.permanentInsane" class="wt-roll-detail wt-small" style="color: rgb(var(--mdui-color-error))">
             永久疯狂
           </div>
