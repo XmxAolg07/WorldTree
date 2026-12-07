@@ -11,6 +11,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
+  COC_SPELLS,
   computeDerived,
   evaluateFormula,
   STRATEGY_LIST,
@@ -147,6 +148,7 @@ const cocTabs = computed(() => {
       count: d.madness.immediate.length + d.madness.phobias.length,
     },
     { key: 'attributes', label: '属性注释', count: d.attributeNotes.length },
+    { key: 'spells', label: '法术', count: COC_SPELLS.length },
     { key: 'reference', label: '附录', count: d.optionalRules.length + d.poisons.length },
   ];
 });
@@ -825,6 +827,20 @@ watch(
               <p v-if="a.high" class="wt-small"><span class="wt-muted">高的话：</span>{{ a.high }}</p>
               <p v-if="a.low" class="wt-small"><span class="wt-muted">低的话：</span>{{ a.low }}</p>
               <p v-if="a.remark" class="wt-small wt-muted">{{ a.remark }}</p>
+            </article>
+          </div>
+
+          <!-- 法术 -->
+          <div v-else-if="cocTab === 'spells'" class="wt-coc-list">
+            <article v-for="sp in COC_SPELLS" :key="sp.id" class="wt-coc-card">
+              <div class="wt-row">
+                <strong>{{ sp.name }}</strong>
+                <span class="wt-chip">神话 {{ sp.mythos }}+</span>
+                <div class="wt-spacer"></div>
+                <span class="wt-small wt-muted">MP {{ sp.cost.mp }} / SAN {{ sp.cost.san }}</span>
+              </div>
+              <div class="wt-small wt-muted">施法时间 {{ sp.castTime }} · 射程 {{ sp.range }} · 持续 {{ sp.duration }}</div>
+              <p class="wt-small" style="margin: 6px 0 0">{{ sp.description }}</p>
             </article>
           </div>
 

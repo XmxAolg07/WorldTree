@@ -186,9 +186,17 @@ export function attack(session: Session, input: AttackInput): CombatActionResult
 
   let combatants = combat.combatants.map((c) => c);
   if (result.hit && result.damage > 0) {
-    const applied = applyDamage(defender, result.damage, result.majorWound);
+    const applied = applyDamage(defender, result.damage, result.majorWound, {
+      con: defSheet?.attributes.CON,
+      rollSkill,
+    });
     notes.push(...applied.notes);
     combatants = combatants.map((c) => (c.id === defender.id ? applied.combatant : c));
+    if (applied.conCheck) {
+      log.push(
+        `重伤体质检定 ${applied.conCheck.roll}/${defSheet?.attributes.CON ?? '—'} → ${applied.conCheck.label}`,
+      );
+    }
 
     // 濒死：立刻做一次体质检定
     if (applied.combatant.dying && defSheet) {

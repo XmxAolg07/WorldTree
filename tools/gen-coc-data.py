@@ -634,7 +634,7 @@ def read_weapons(wb) -> list[dict]:
     out = []
     for r in range(2, ws.max_row + 1):
         name = one_line(cell(ws, r, 2))
-        if not name or SEP_RE.match(name):
+        if not name or SEP_RE.match(name) or re.fullmatch(r'\d+(\.\d+)?', name):
             continue
         out.append({
             'name': name,
@@ -659,7 +659,7 @@ def read_armor(wb) -> list[dict]:
     out = []
     for r in range(2, ws.max_row + 1):
         name = one_line(cell(ws, r, 2))
-        if not name or SEP_RE.match(name):
+        if not name or SEP_RE.match(name) or re.fullmatch(r'\d+(\.\d+)?', name):
             continue
         out.append({
             'name': name,

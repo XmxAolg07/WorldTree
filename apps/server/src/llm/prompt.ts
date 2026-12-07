@@ -1,5 +1,6 @@
 import {
   estimateTokens,
+  learnedSpells,
   META_END,
   META_START,
   renderAbilities,
@@ -134,6 +135,17 @@ function sheetText(
     `状态：${resourceParts.join('，')}`,
     sheet.conditions?.length ? `状态标记：${sheet.conditions.join('、')}` : '',
     sheet.items?.length ? `随身物品：${sheet.items.join('、')}` : '',
+    // 装备只注入当前携带的 1–3 件，避免把整张武器表塞进上下文（任务 9）
+    sheet.weapons?.length ? `携带武器：${sheet.weapons.slice(0, 3).join('、')}` : '',
+    sheet.armor?.length ? `穿戴护甲：${sheet.armor.slice(0, 3).join('、')}` : '',
+    typeof sheet.cash === 'number' ? `现金：${sheet.cash}` : '',
+    // 只注入已学法术，不把法术表整本塞进去（任务 11）
+    learnedSpells(sheet).length
+      ? `已学法术：${learnedSpells(sheet)
+          .map((sp) => `${sp.name}（神话 ${sp.mythos}，MP ${sp.cost.mp}，SAN ${sp.cost.san}）`)
+          .slice(0, 6)
+          .join('、')}`
+      : '',
     skills ? `技能：${skills}` : '',
   ]
     .filter(Boolean)
@@ -323,6 +335,13 @@ function buildSystem(input: PromptInput): string {
 
   const stateLines: string[] = [];
   if (session.state.scene) stateLines.push(`当前场景：${session.state.scene}`);
+  // 游戏内时钟（任务 12）：由回合数推进，不读真实时间
+  if (typeof session.state.clock === 'number') {
+    const total = Math.max(0, session.state.clock);
+    const day = Math.floor(total / 24) + 1;
+    const hour = total % 24;
+    stateLines.push(`游戏内时间：第 ${day} 天 ${String(hour).padStart(2, '0')}:00`);
+  }
   if (session.state.summary) stateLines.push(`前情提要：${session.state.summary}`);
   if (session.state.flags.length) stateLines.push(`关键标记：${session.state.flags.join('、')}`);
   const vars = Object.entries(session.state.vars ?? {});

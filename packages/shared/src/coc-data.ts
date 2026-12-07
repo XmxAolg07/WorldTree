@@ -11274,21 +11274,6 @@ export const COC_DATA: CocData = {
       "note": ""
     },
     {
-      "name": "0",
-      "skill": "手枪",
-      "damage": "1D6+1",
-      "range": "10",
-      "impale": "√",
-      "attacksPerRound": "1/4",
-      "ammo": "1",
-      "malfunction": "95",
-      "eras": "罕见",
-      "price": "30/300",
-      "invented": "1547年",
-      "type": "手枪",
-      "note": "正常来说每回合只能击发一次，\n括号内是连发最大数。"
-    },
-    {
       "name": ".22(5.6mm)小型自动手枪",
       "skill": "手枪",
       "damage": "1D6",

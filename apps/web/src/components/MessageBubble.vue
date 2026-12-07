@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue';
 import type { Message } from '@worldtree/shared';
 import { assetUrl } from '@/utils/image';
+import { askConfirm } from '@/utils/ui';
 import WtAvatar from './WtAvatar.vue';
 import WtLoader from './WtLoader.vue';
 
@@ -67,6 +68,47 @@ const rollSummary = computed(() => {
 });
 
 const events = computed(() => props.message.meta?.events ?? []);
+
+/* ------------------------------------------------------------------ */
+/* 暗骰遮罩（任务 5）                                                   */
+/* ------------------------------------------------------------------ */
+
+/** 本条消息里的暗骰检定（完整数值仍在 meta，只是默认不展示） */
+const hiddenCheck = computed(() => props.message.meta?.checks?.find((c) => c.hidden) ?? null);
+
+/** 本次会话里刚解锁的消息 id（刷新后由 localStorage 恢复） */
+const unlockedIds = ref<Set<string>>(new Set());
+
+function secretStorageKey(id: string): string {
+  return `wt.secret.${id}`;
+}
+
+function isSecretUnlocked(id: string): boolean {
+  if (unlockedIds.value.has(id)) return true;
+  try {
+    return localStorage.getItem(secretStorageKey(id)) === '1';
+  } catch {
+    // 隐私模式 / 禁用存储时退化为「本次阅读内解锁」
+    return false;
+  }
+}
+
+const secretMasked = computed(() => !!hiddenCheck.value && !isSecretUnlocked(props.message.id));
+
+async function revealSecret(): Promise<void> {
+  if (!hiddenCheck.value) return;
+  const ok = await askConfirm(
+    '查看暗骰结果？',
+    '这是 KP 掷出的暗骰。确认后这条记录会显示完整数值，之后刷新仍然可见。',
+  );
+  if (!ok) return;
+  try {
+    localStorage.setItem(secretStorageKey(props.message.id), '1');
+  } catch {
+    /* 存不了就只解锁当前这次渲染 */
+  }
+  unlockedIds.value = new Set([...unlockedIds.value, props.message.id]);
+}
 
 /** 命中的世界书条目里，带配图的那几条 */
 const loreImages = computed(() =>
@@ -143,8 +185,23 @@ const timeText = computed(() =>
         </div>
       </div>
 
+      <!-- 暗骰：先只显示「KP 掷了 N 次骰」，二次确认后才显示数值 -->
+      <div v-if="secretMasked && hiddenCheck" class="wt-roll wt-roll-secret">
+        <span class="material-icons-outlined wt-roll-icon">visibility_off</span>
+        <div class="wt-roll-body">
+          <div class="wt-roll-title">
+            <strong>{{ hiddenCheck.skill }}</strong>
+            <span class="wt-roll-formula">KP 掷了 {{ hiddenCheck.candidates?.length ?? 1 }} 次骰</span>
+          </div>
+          <div class="wt-roll-detail wt-muted wt-small">
+            暗骰结果被遮罩；引擎已经按它结算，只是不直接告诉你点数。
+          </div>
+          <mdui-button variant="text" @click="revealSecret">查看</mdui-button>
+        </div>
+      </div>
+
       <!-- 检定卡片 -->
-      <div v-if="rollSummary" class="wt-roll">
+      <div v-if="rollSummary && !secretMasked" class="wt-roll">
         <span class="material-icons-outlined wt-roll-icon">casino</span>
         <div class="wt-roll-body">
           <div class="wt-roll-title">
@@ -326,6 +383,13 @@ const timeText = computed(() =>
   background: rgb(var(--mdui-color-tertiary-container));
   color: rgb(var(--mdui-color-on-tertiary-container));
   align-self: flex-start;
+}
+
+/* 暗骰遮罩：视觉上比明骰克制一点，提示这是「未揭晓」的信息 */
+.wt-roll-secret {
+  background: rgba(var(--mdui-color-surface-container-highest), 0.9);
+  color: rgb(var(--mdui-color-on-surface));
+  border: 1px dashed rgba(var(--mdui-color-outline), 0.5);
 }
 
 .wt-roll-icon {

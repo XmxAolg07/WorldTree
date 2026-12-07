@@ -317,6 +317,14 @@ export interface CocSheet {
   /** 状态标签 */
   conditions: string[];
   items: string[];
+  /** 携带武器（名字对应 coc-data 的武器表，任务 9） */
+  weapons?: string[];
+  /** 穿戴护甲（名字对应防具表） */
+  armor?: string[];
+  /** 现金（按时代计价，任务 9） */
+  cash?: number;
+  /** 已学法术（对应 coc-spells 的 id，任务 11） */
+  spells?: string[];
   /** 背景故事 */
   backstory?: string;
   /** 信念/理念 */
@@ -611,6 +619,11 @@ export interface ScriptChoice {
   requireRelationship?: { target: string; min?: number; max?: number };
   /** 检定要求 */
   check?: { skill: string; difficulty?: CheckDifficulty };
+  /**
+   * 对抗检定（任务 10）：玩家用 actor 技能对抗 NPC 的 target 技能。
+   * 剧本写法：`{opposed=潜行:侦查}`。
+   */
+  opposed?: { actor: string; target: string };
   effects?: ScriptEffect;
   /** 选择后给模型的引导 */
   prompt?: string;
@@ -891,6 +904,18 @@ export interface PendingCheckState {
   options: { push: boolean; luck: boolean; luckCost: number };
 }
 
+/** 伤势状态（任务 8）。放在 state，与面板 HP 互补 */
+export interface WoundsState {
+  /** 是否受过重伤（累计，不因回血消失） */
+  major: boolean;
+  unconscious: boolean;
+  dying: boolean;
+  /** 急救是否已经稳定伤情 */
+  stabilized: boolean;
+  /** 本局累计受到的伤害 */
+  total: number;
+}
+
 export interface SessionState {  vars: Record<string, unknown>;
   flags: string[];
   scene: string;
@@ -905,6 +930,13 @@ export interface SessionState {  vars: Record<string, unknown>;
    * 处理完必须清空。
    */
   pendingCheck?: PendingCheckState;
+  /** 伤势（任务 8）：重伤/昏迷/濒死/稳定 */
+  wounds?: WoundsState;
+  /**
+   * 游戏内时钟（小时，任务 12）。
+   * 引擎每回合推进，**不读真实时间**，保证同一存档可复现。
+   */
+  clock?: number;
   /**
    * 理智状态（任务 6）。放在 state 而不是 sheet：
    * 它是「这条世界线」的心理状态，换角色/换卡不该带走。
@@ -1097,6 +1129,10 @@ export interface RulePack {
   mythosArmor?: boolean;
   /** 是否支持战斗流程 */
   combat: boolean;
+  /**
+   * 幸运恢复（任务 12）。默认不恢复；`perChapter` 表示每进入新章节恢复多少点。
+   */
+  luckRecover?: { perChapter?: number };
   /**
    * 没有角色面板 / 没有该技能时的固定难度值。
    * 剧本简化包靠这个，让作者不写技能值也能检定。

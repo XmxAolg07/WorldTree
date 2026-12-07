@@ -146,7 +146,29 @@ export function applyScriptEffect(state: SessionState, effect?: ScriptEffect | n
   if (next.sheet) {
     const s = next.sheet;
     if (effect.sanDelta) s.san = Math.max(0, Math.min(s.sanMax, s.san + effect.sanDelta));
-    if (effect.hpDelta) s.hp = Math.max(0, Math.min(s.hpMax, s.hp + effect.hpDelta));
+    if (effect.hpDelta) {
+      s.hp = Math.max(0, Math.min(s.hpMax, s.hp + effect.hpDelta));
+      // 伤势状态（任务 8）：脚本扣血也按「重伤 → 濒死 / 未重伤 → 昏迷」走
+      if (effect.hpDelta < 0) {
+        const dmg = -effect.hpDelta;
+        const majorNow = dmg >= Math.ceil(Math.max(1, s.hpMax) / 2);
+        const major = !!(next.wounds?.major || majorNow);
+        const dying = s.hp <= 0 && major;
+        const unconscious = s.hp <= 0 ? !major : majorNow && !!next.wounds?.unconscious;
+        next.wounds = {
+          major,
+          dying,
+          unconscious,
+          stabilized: false,
+          total: (next.wounds?.total ?? 0) + dmg,
+        };
+        if (major && !s.conditions.includes('重伤')) s.conditions.push('重伤');
+        if (dying && !s.conditions.includes('濒死')) s.conditions.push('濒死');
+        if (unconscious && !s.conditions.includes('昏迷')) s.conditions.push('昏迷');
+      } else if (next.wounds) {
+        next.wounds = { ...next.wounds, dying: false, unconscious: false };
+      }
+    }
     if (effect.mpDelta) s.mp = Math.max(0, Math.min(s.mpMax, s.mp + effect.mpDelta));
     if (effect.luckDelta) {
       const cur = s.luck ?? s.attributes.LUCK;
@@ -426,9 +448,13 @@ export function initialState(script: StoryScript | null, rulePackId: SessionStat
   return state;
 }
 
-/** 每回合结束推进事件冷却 */
+/** 每回合结束推进事件冷却与游戏内时钟（任务 12：不读真实时间） */
 export function endTurn(state: SessionState): SessionState {
-  return { ...state, events: tickEvents(state.events) };
+  return {
+    ...state,
+    events: tickEvents(state.events),
+    clock: Math.max(0, Math.round(state.clock ?? 0) + 1),
+  };
 }
 
 /* ------------------------------------------------------------------ */

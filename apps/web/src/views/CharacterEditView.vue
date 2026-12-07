@@ -258,6 +258,14 @@ function setPaidWith(i: number, value: string): void {
   s.paidWith = value as 'occupation' | 'interest' | 'free';
 }
 
+/** 明骰 / 暗骰（任务 5）：省略 = 跟随规则包 secretSkills */
+function setSkillVisibility(i: number, value: string): void {
+  const s = form.sheet?.skills[i];
+  if (!s) return;
+  if (value === 'open' || value === 'secret') s.visibility = value;
+  else delete s.visibility;
+}
+
 /** COC 调查员背景 8 项 */
 const backgroundFields: { key: string; label: string }[] = [
   { key: 'backstory', label: '背景故事' },
@@ -277,6 +285,20 @@ function backgroundValue(key: string): string {
 function setBackground(key: string, value: string): void {
   if (!form.sheet) return;
   (form.sheet as unknown as Record<string, unknown>)[key] = value;
+}
+
+/** 装备（任务 9）：武器 / 护甲 / 现金 */
+function setSheetList(key: 'weapons' | 'armor' | 'spells', value: string): void {
+  if (!form.sheet) return;
+  form.sheet[key] = value
+    .split(/[、,，]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function setCash(value: number): void {
+  if (!form.sheet) return;
+  form.sheet.cash = Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
 }
 
 const skillMax = computed(() => schema.value?.skillMax ?? 99);
@@ -905,6 +927,16 @@ onMounted(load);
                     <option value="interest">兴趣</option>
                     <option value="free">自由</option>
                   </select>
+                  <select
+                    class="wt-paid-select"
+                    :value="s.visibility ?? ''"
+                    title="明骰 / 暗骰"
+                    @change="setSkillVisibility(i, ($event.target as HTMLSelectElement).value)"
+                  >
+                    <option value="">默认</option>
+                    <option value="open">明骰</option>
+                    <option value="secret">暗骰</option>
+                  </select>
                   <mdui-button-icon
                     icon="restart_alt"
                     small
@@ -947,6 +979,45 @@ onMounted(load);
               variant="outlined"
               @input="form.sheet.items = ($event.target as any).value.split(/[、,，]+/).map((s: string) => s.trim()).filter(Boolean)"
             ></mdui-text-field>
+
+            <!-- 装备（任务 9） -->
+            <div v-if="isCocSheet" class="wt-field">
+              <div class="wt-label">装备</div>
+              <div class="wt-form-row" style="display: flex; gap: 10px; flex-wrap: wrap">
+                <mdui-text-field
+                  :model-value="(form.sheet.weapons ?? []).join('、')"
+                  label="携带武器（用顿号分隔，如：.38左轮、猎枪）"
+                  variant="outlined"
+                  style="flex: 1 1 260px"
+                  @input="setSheetList('weapons', ($event.target as any).value)"
+                ></mdui-text-field>
+                <mdui-text-field
+                  :model-value="(form.sheet.armor ?? []).join('、')"
+                  label="穿戴护甲"
+                  variant="outlined"
+                  style="flex: 1 1 220px"
+                  @input="setSheetList('armor', ($event.target as any).value)"
+                ></mdui-text-field>
+                <label class="wt-small" style="display: inline-flex; align-items: center; gap: 6px">
+                  现金
+                  <input
+                    :value="form.sheet.cash ?? 0"
+                    type="number"
+                    min="0"
+                    class="wt-num-input"
+                    style="width: 110px"
+                    @change="setCash(($event.target as HTMLInputElement).valueAsNumber)"
+                  />
+                </label>
+              </div>
+              <mdui-text-field
+                :model-value="(form.sheet.spells ?? []).join('、')"
+                label="已学法术（填法术名或 id，用顿号分隔；百科「法术」页可查）"
+                variant="outlined"
+                style="margin-top: 8px"
+                @input="setSheetList('spells', ($event.target as any).value)"
+              ></mdui-text-field>
+            </div>
           </template>
         </section>
 

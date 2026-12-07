@@ -10,9 +10,12 @@ import {
   mergeAbilities,
   META_END,
   META_START,
+  opposedCheck,
   performCheck,
+  recoverLuckOnChapter,
   renderLegacy,
   resetUsesFor,
+  resolveSkillValue,
   sanCheck,
   shortId,
   spendLuckToSucceed,
@@ -584,21 +587,42 @@ export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): Asy
     if (checks.length) yield { type: 'checks', checks };
     if (rolls.length) yield { type: 'rolls', rolls };
   } else if (req.intent === 'choice') {
-    // 选项自带检定（用刚才选中的那个选项）
-    const checkReq =
-      pickedChoice?.check ??
-      (intent.skill ? { skill: intent.skill, difficulty: intent.difficulty } : undefined);
-    if (checkReq) {
-      const bundle = runCheck(state, checkReq, pack, rng, { abilities, failForward });
-      state = bundle.state;
-      if (bundle.check) {
-        checks.push(bundle.check);
-        rollText = `${bundle.check.skill}：${bundle.check.detail} → ${bundle.check.label}`;
-        // 失败且不允许「失败推进」时，明确告诉模型这一手要付代价、不能当成功写
-        if (bundle.blocked) checkBlocked = true;
+    // 对抗检定（任务 10）：剧本选项写 {opposed=潜行:侦查}
+    if (pickedChoice?.opposed) {
+      const actorSkill = pickedChoice.opposed.actor;
+      const targetSkill = pickedChoice.opposed.target;
+      const sheet = effectiveSheet(state.sheet, abilities);
+      const actorValue = resolveSkillValue(sheet, actorSkill) ?? pack.difficultyPresets?.regular ?? 50;
+      // NPC 没有面板：用规则包的固定难度值对打（追逐/潜行这类「一次对抗 + 叙事」）
+      const npcValue = pack.difficultyPresets?.regular ?? 50;
+      const opposed = opposedCheck(
+        {
+          actor: { name: playerChar?.name ?? '你', skill: actorSkill, target: actorValue },
+          target: { name: '对手', skill: targetSkill, target: npcValue },
+        },
+        (skill, target, diff) => performCheck({ skill, target, difficulty: diff, rng, pack }),
+      );
+      checks.push(opposed.actorCheck, opposed.targetCheck);
+      rollText = opposed.detail;
+      if (opposed.winner !== 'actor' && !failForward) checkBlocked = true;
+      if (checks.length) yield { type: 'checks', checks };
+    } else {
+      // 选项自带检定（用刚才选中的那个选项）
+      const checkReq =
+        pickedChoice?.check ??
+        (intent.skill ? { skill: intent.skill, difficulty: intent.difficulty } : undefined);
+      if (checkReq) {
+        const bundle = runCheck(state, checkReq, pack, rng, { abilities, failForward });
+        state = bundle.state;
+        if (bundle.check) {
+          checks.push(bundle.check);
+          rollText = `${bundle.check.skill}：${bundle.check.detail} → ${bundle.check.label}`;
+          // 失败且不允许「失败推进」时，明确告诉模型这一手要付代价、不能当成功写
+          if (bundle.blocked) checkBlocked = true;
+        }
       }
+      if (checks.length) yield { type: 'checks', checks };
     }
-    if (checks.length) yield { type: 'checks', checks };
   } else if (intent.skill && autoCheckOn && intent.risky) {
     // 自动检定：有风险的行为（世界关掉 autoCheck 时不掷）
     const bundle = runCheck(state, { skill: intent.skill, difficulty: intent.difficulty }, pack, rng, { abilities, failForward });
@@ -1062,6 +1086,11 @@ export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): Asy
   state = resetUsesFor(state, abilities, 'turn');
   if (session.state.scene !== state.scene) {
     state = resetUsesFor(state, abilities, 'scene');
+    // 章节切换时按规则包恢复幸运（任务 12：默认不恢复）
+    if (state.sheet) {
+      const luck = recoverLuckOnChapter(state.sheet, pack);
+      if (luck.recovered > 0) state = { ...state, sheet: luck.sheet };
+    }
   }
 
   // 偏离不进 UI：这一整套「把故事拉回来」的机制对玩家是不可见的兜底手段

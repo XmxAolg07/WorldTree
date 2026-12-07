@@ -14,6 +14,7 @@
  */
 
 import type { CocSheet } from './types.js';
+import { COC_DATA, type CocArmor, type CocWeapon } from './coc-data.js';
 
 /** COC 属性的合法范围 */
 export const COC_ATTR_MIN = 1;
@@ -218,4 +219,130 @@ export function moveRate(dex: number, siz: number, options: MoveRateOptions = {}
   const agePenalty = options.age ? ageAdjustments(options.age).movePenalty : 0;
   const armor = Math.max(0, Math.round(options.armorPenalty ?? 0));
   return Math.max(0, base - agePenalty - armor);
+}
+
+/* ------------------------------------------------------------------ */
+/* 装备（任务 9）：按名字查静态表，供引擎与提示词使用                     */
+/* ------------------------------------------------------------------ */
+
+/** 名字查武器（先精确、再包含，容忍「老左轮」这类简称） */
+export function findWeapon(name: string): CocWeapon | undefined {
+  const n = (name ?? '').trim();
+  if (!n) return undefined;
+  return (
+    COC_DATA.weapons.find((w) => w.name === n) ??
+    COC_DATA.weapons.find((w) => w.name.includes(n) || n.includes(w.name))
+  );
+}
+
+/** 名字查护甲 */
+export function findArmor(name: string): CocArmor | undefined {
+  const n = (name ?? '').trim();
+  if (!n) return undefined;
+  return (
+    COC_DATA.armor.find((a) => a.name === n) ??
+    COC_DATA.armor.find((a) => a.name.includes(n) || n.includes(a.name))
+  );
+}
+
+export interface WeaponProfile {
+  name: string;
+  skill: string;
+  damage: string;
+  range: string;
+  /** 故障值；'——' / 空 表示不判故障 */
+  malfunction?: number;
+  /** 是否贯穿 */
+  impale: boolean;
+}
+
+/** 把静态武器行转成引擎能用的配置（数值解析失败就当成没有该属性） */
+export function weaponProfile(name: string): WeaponProfile | null {
+  const w = findWeapon(name);
+  if (!w) return null;
+  const mal = /^\s*(\d+)\s*$/.exec(w.malfunction);
+  return {
+    name: w.name,
+    skill: w.skill || '格斗',
+    damage: w.damage,
+    range: w.range,
+    malfunction: mal ? Number(mal[1]) : undefined,
+    impale: /√/.test(w.impale),
+  };
+}
+
+/** 护甲值（"视情况"/"——" 按 0 处理） */
+export function armorValue(name: string): number {
+  const a = findArmor(name);
+  if (!a) return 0;
+  const m = /^\s*(\d+)/.exec(a.protection);
+  return m ? Number(m[1]) : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* 信用评级 → 资产（任务 9）                                             */
+/* ------------------------------------------------------------------ */
+
+export type AssetEra = '1920s' | 'modern';
+
+/** 把 "CR × 2" / "5万" / "没有" 这类写法折成数字（credit 为信用评级） */
+export function evalAssetAmount(expr: string, credit: number): number {
+  const s = String(expr ?? '').trim();
+  if (!s || s === '没有' || s === '——' || s === 'N/A') return 0;
+  const unit = (u?: string): number => (u === '万' ? 1e4 : u === '亿' ? 1e8 : 1);
+  const cr = /CR\s*[×xX*]\s*([\d.]+)\s*(万|亿)?/.exec(s);
+  if (cr) {
+    const n = Number(cr[1]);
+    return Number.isFinite(n) ? Math.round(credit * n * unit(cr[2])) : 0;
+  }
+  const num = /([\d.]+)\s*(万|亿)?/.exec(s);
+  if (num) {
+    const n = Number(num[1]);
+    return Number.isFinite(n) ? Math.round(n * unit(num[2])) : 0;
+  }
+  return 0;
+}
+
+export interface AssetBreakdown {
+  era: AssetEra;
+  level: string;
+  creditMin: number;
+  creditMax: number;
+  /** 现金 */
+  cash: number;
+  /** 其他资产 */
+  otherAssets: number;
+  /** 消费水平（每月可支配） */
+  spending: number;
+  cashText: string;
+  otherAssetsText: string;
+  spendingText: string;
+}
+
+/**
+ * 信用评级 → 生活水平与资产。
+ *
+ * 表来自参考卡的「资产及物价参考」：1920s 美国与「现代 美国」两张。
+ * 信誉 30 按 1920s：标准（10-49），现金 CR×2 = 60，其他资产 CR×50 = 1500。
+ */
+export function creditToAssets(credit: number, era: AssetEra = '1920s'): AssetBreakdown | null {
+  const cr = Number.isFinite(credit) ? Math.max(0, Math.min(99, Math.round(credit))) : 0;
+  const table = COC_DATA.assets.find((t) => (era === '1920s' ? t.title.includes('1920') : t.title.includes('现代')));
+  if (!table) return null;
+  const tier =
+    table.tiers.find((t) => t.creditMin !== null && cr >= t.creditMin && cr <= (t.creditMax ?? t.creditMin)) ??
+    table.tiers[table.tiers.length - 1];
+  if (!tier) return null;
+  return {
+    era,
+    level: tier.level,
+    creditMin: tier.creditMin ?? 0,
+    creditMax: tier.creditMax ?? 99,
+    cash: evalAssetAmount(tier.cash, cr),
+    otherAssets: evalAssetAmount(tier.otherAssets, cr),
+    spending: evalAssetAmount(tier.spending, cr),
+    cashText: tier.cash,
+    otherAssetsText: tier.otherAssets,
+    spendingText: tier.spending,
+  };
 }

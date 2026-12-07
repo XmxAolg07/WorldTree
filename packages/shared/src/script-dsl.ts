@@ -134,6 +134,7 @@ function parseDifficulty(raw?: string): CheckDifficulty {
 /** 解析 `{check=侦查 常规 san=-1d3 flag=鲁莽 var:线索=铅哨}` */
 function parseChoiceAttrs(raw: string): {
   check?: ScriptChoice['check'];
+  opposed?: ScriptChoice['opposed'];
   effect: ScriptEffect;
   req: Partial<ScriptChoice>;
 } {
@@ -141,6 +142,7 @@ function parseChoiceAttrs(raw: string): {
   const effect: ScriptEffect = {};
   const req: Partial<ScriptChoice> = {};
   let check: ScriptChoice['check'];
+  let opposed: ScriptChoice['opposed'];
   let relMin: number | undefined;
   let relMax: number | undefined;
   let relTarget: string | undefined;
@@ -188,6 +190,12 @@ function parseChoiceAttrs(raw: string): {
       case 'goto':
         effect.goto = value;
         break;
+      // 对抗检定：opposed=潜行:侦查（玩家技能:NPC 技能）
+      case 'opposed': {
+        const [actor, target] = value.split(/[:：]/).map((s) => s.trim());
+        if (actor && target) opposed = { actor, target };
+        break;
+      }
       // 条件：require=flag:xxx / ability:名 / legacy:标记 / rel:目标
       case 'require': {
         const [kind, ...rest] = value.split(':');
@@ -223,7 +231,7 @@ function parseChoiceAttrs(raw: string): {
     req.requireRelationship = { target: relTarget, min: relMin, max: relMax };
   }
 
-  return { check, effect: Object.keys(effect).length ? effect : {}, req };
+  return { check, opposed, effect: Object.keys(effect).length ? effect : {}, req };
 }
 
 /** 支持 "-1d3"、"+2"、"3" 这类写法（求值在引擎里做，这里保留表达式） */
@@ -535,7 +543,7 @@ export function compileScript(markdown: string, options: ParseOptions = {}): {
     if (choiceMatch && current) {
       const [, textRaw, target, attrsRaw] = choiceMatch;
       const combined = (attrsRaw ?? '').replace(/[{}]/g, ' ');
-      const { check, effect, req } = attrsRaw
+      const { check, opposed, effect, req } = attrsRaw
         ? parseChoiceAttrs(combined)
         : { effect: {} as ScriptEffect, req: {} as Partial<ScriptChoice> };
       current.choices.push({
@@ -543,6 +551,7 @@ export function compileScript(markdown: string, options: ParseOptions = {}): {
         text: textRaw.trim(),
         next: target?.trim() || undefined,
         check,
+        opposed,
         ...req,
         effects: Object.keys(effect).length ? effect : undefined,
       });
@@ -682,6 +691,7 @@ export function serializeScript(script: StoryScript): string {
     for (const c of node.choices) {
       const parts: string[] = [];
       if (c.check) parts.push(`check=${c.check.skill}${c.check.difficulty && c.check.difficulty !== 'regular' ? ` ${c.check.difficulty === 'hard' ? '困难' : '极难'}` : ''}`);
+      if (c.opposed) parts.push(`opposed=${c.opposed.actor}:${c.opposed.target}`);
       if (c.effects?.sanDelta) parts.push(`san=${c.effects.sanDelta}`);
       if (c.effects?.hpDelta) parts.push(`hp=${c.effects.hpDelta}`);
       for (const f of c.effects?.addFlags ?? []) parts.push(`flag=${f}`);

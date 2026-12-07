@@ -14,7 +14,7 @@
 import { rollDelta, rollDie, type Rng } from './dice.js';
 import { damageBonusExpr } from './coc-derived.js';
 import { COC_MADNESS } from './coc-data.js';
-import { mythosValue, resourceMax, resourceValue } from './sheet.js';
+import { mythosValue, resourceMax, resourceValue, withResource } from './sheet.js';
 import type {
   CheckDifficulty,
   CheckOutcome,
@@ -296,6 +296,10 @@ export interface Weapon {
   /** 是否吃伤害加值 */
   usesDb?: boolean;
   range?: string;
+  /** 故障值（掷 1D100 ≥ 此值卡壳）；没有则不判 */
+  malfunction?: number;
+  /** 是否贯穿武器（极难/大成功时伤害最大化并追加一次） */
+  impale?: boolean;
 }
 
 export const WEAPONS: Record<string, Weapon> = {
@@ -334,17 +338,40 @@ export interface AttackResult {
   majorWound: boolean;
   /** 目标是否进入濒死 */
   dying: boolean;
+  /** 目标是否昏迷（未重伤但 HP 归零） */
+  unconscious?: boolean;
+  /** 武器是否卡壳/故障 */
+  jammed?: boolean;
+  /** 被护甲吸收的伤害 */
+  armorAbsorbed?: number;
+  /** 是否贯穿 */
+  impaled?: boolean;
   detail: string;
+}
+
+/** 取伤害表达式的最大值（贯穿武器用），如 "1d8+2" → 10 */
+export function maxDamageOf(expr: string): number {
+  const m = /^(\d*)d(\d+)([+-]\d+)?$/i.exec(expr.trim());
+  if (!m) {
+    const n = Number(expr);
+    return Number.isFinite(n) ? Math.max(0, n) : 0;
+  }
+  const count = m[1] ? Number(m[1]) : 1;
+  const faces = Number(m[2]);
+  const mod = m[3] ? Number(m[3]) : 0;
+  return Math.max(0, count * faces + mod);
 }
 
 /**
  * 一次攻击：攻击方掷格斗/射击，防守方可以选择闪避或格斗反击。
- * 规则：攻击成功且防守失败 → 命中；反击成功且攻击失败 → 防守方反伤（此处仅标记）。
+ *
+ * 任务 9 补齐：故障值（卡壳）、护甲减伤（不为负）、贯穿（极难/大成功
+ * 时伤害最大化并追加一次）。所有随机仍只走传入的 rng。
  */
 export function resolveAttack(input: {
   weapon: Weapon;
   attacker: { name: string; skillValue: number; db: string; difficulty?: CheckDifficulty };
-  defender: { name: string; skill: string; skillValue: number; hp: number; hpMax: number };
+  defender: { name: string; skill: string; skillValue: number; hp: number; hpMax: number; armor?: number };
   defenderChoice?: 'dodge' | 'fightBack';
   rng: Rng;
   rollSkill: (skill: string, target: number, difficulty?: CheckDifficulty) => CheckResult;
@@ -352,21 +379,31 @@ export function resolveAttack(input: {
   const { weapon, attacker, defender, rng } = input;
   const attack = input.rollSkill(weapon.skill, attacker.skillValue, attacker.difficulty ?? 'regular');
 
+  // 故障判定：1D100 ≥ 故障值 → 卡壳，本次必定不命中
+  let jammed = false;
+  if (typeof weapon.malfunction === 'number' && weapon.malfunction < 100) {
+    const jamRoll = rollDie(100, rng);
+    jammed = jamRoll >= weapon.malfunction;
+  }
+
   const defenseSkill = (input.defenderChoice ?? 'dodge') === 'fightBack' ? '格斗' : '闪避';
   const defense = input.rollSkill(defenseSkill, defender.skillValue, 'regular');
 
   const ar = outcomeRank(attack.outcome);
   const dr = outcomeRank(defense.outcome);
 
-  // 大失败直接算失手并可能自伤（这里只记录）
-  const hit = ar > dr && ar > 0;
   const critical = attack.outcome === 'extreme' || attack.outcome === 'critical';
+  const hit = !jammed && ar > dr && ar > 0;
 
   let damage = 0;
   let damageExpr = resolveDamageExpr(weapon, attacker.db);
+  let impaled = false;
   if (hit) {
-    if (critical && !damageExpr.includes('d')) {
-      // 固定伤害的暴击：最大化
+    if (critical && weapon.impale) {
+      // 贯穿：最大伤害 + 再掷一次
+      impaled = true;
+      damage = maxDamageOf(damageExpr) + Math.max(0, rollDelta(damageExpr, rng));
+    } else if (critical && !damageExpr.includes('d')) {
       damage = Number(damageExpr) || 0;
     } else {
       damage = Math.max(0, rollDelta(damageExpr, rng));
@@ -374,18 +411,45 @@ export function resolveAttack(input: {
     }
   }
 
+  // 护甲减伤：吸收量不超过实际伤害，扣完最低 0
+  const armor = Math.max(0, Math.round(defender.armor ?? 0));
+  const armorAbsorbed = Math.min(damage, armor);
+  damage = Math.max(0, damage - armor);
+
   const majorWound = damage >= Math.max(1, Math.ceil(defender.hpMax / 2));
-  const dying = defender.hp - damage <= 0;
+  const hpAfter = Math.max(0, defender.hp - damage);
+  const dying = hpAfter <= 0 && majorWound;
+  const unconscious = hpAfter <= 0 && !majorWound;
 
   const bits = [
     `${weapon.name}：${attack.skill} ${attack.roll}/${attacker.skillValue}（${attack.label}）`,
     `对 ${defender.name} 的${defenseSkill} ${defense.roll}/${defender.skillValue}（${defense.label}）`,
-    hit ? `命中，伤害 ${damage}（${damageExpr}）` : '未命中',
   ];
+  if (jammed) bits.push('武器卡壳（故障）');
+  else if (!hit) bits.push('未命中');
+  else {
+    bits.push(`命中，伤害 ${damage}（${damageExpr}${impaled ? '，贯穿' : ''}）`);
+    if (armorAbsorbed > 0) bits.push(`护甲吸收 ${armorAbsorbed}`);
+  }
   if (majorWound) bits.push('造成重伤');
   if (dying) bits.push('目标濒死');
+  else if (unconscious) bits.push('目标昏迷');
 
-  return { attack, defense, hit, critical, damage, damageExpr, majorWound, dying, detail: bits.join('，') };
+  return {
+    attack,
+    defense,
+    hit,
+    critical,
+    damage,
+    damageExpr,
+    majorWound,
+    dying,
+    unconscious,
+    jammed,
+    armorAbsorbed,
+    impaled,
+    detail: bits.join('，'),
+  };
 }
 
 /** 濒死：每轮体质检定，失败即死亡 */
@@ -455,31 +519,191 @@ export function currentCombatant(combat: CombatState): Combatant | null {
   return combat.combatants.find((c) => c.id === id) ?? null;
 }
 
-/** 把伤害应用到战斗单位上，处理重伤/濒死/昏迷 */
+/** 把伤害应用到战斗单位上，处理重伤 / 昏迷 / 濒死的**显式顺序**（任务 8） */
+export interface DamageApplyResult {
+  combatant: Combatant;
+  notes: string[];
+  /** 重伤且 HP>0 时的体质检定（传了 rollSkill 才掷） */
+  conCheck?: CheckResult;
+  /** 本次是否因重伤昏迷 */
+  knockedOut: boolean;
+}
+
+/**
+ * 规则顺序（AGENT-TASK 任务 8）：
+ *  1. 单次伤害 ≥ ceil(HPmax/2) → 重伤
+ *  2. 重伤且 HP>0 → CON 失败则昏迷
+ *  3. HP=0 且未重伤 → 昏迷（**不是濒死**）
+ *  4. HP=0 且重伤 → 濒死（每轮 CON 失败死亡，见 dyingCheck）
+ *
+ * 旧实现只要 HP 归零就进濒死，把「轻伤晕过去」和「被打到濒死」混成一件事。
+ */
 export function applyDamage(
   combatant: Combatant,
   damage: number,
   majorWound: boolean,
-): { combatant: Combatant; notes: string[] } {
+  options: {
+    con?: number;
+    rollSkill?: (skill: string, target: number, difficulty?: CheckDifficulty) => CheckResult;
+  } = {},
+): DamageApplyResult {
   const notes: string[] = [];
-  const hp = Math.max(0, combatant.hp - damage);
-  const next: Combatant = { ...combatant, hp, conditions: [...combatant.conditions] };
+  const hpMax = Math.max(1, combatant.hpMax);
+  const dmg = Math.max(0, Math.round(damage));
+  const hp = Math.max(0, combatant.hp - dmg);
+  const major = majorWound || dmg >= Math.ceil(hpMax / 2);
+  const next: Combatant = {
+    ...combatant,
+    hp,
+    conditions: [...combatant.conditions],
+    majorWound: combatant.majorWound || major,
+  };
 
-  if (majorWound && !next.majorWound) {
-    next.majorWound = true;
+  if (major && !combatant.majorWound) {
     next.conditions.push('重伤');
     notes.push(`${next.name} 遭受重伤`);
   }
-  if (hp <= 0 && !next.dying) {
-    next.dying = true;
-    next.conditions.push('濒死');
-    notes.push(`${next.name} 陷入濒死`);
-  } else if (hp === 0 && next.dying) {
-    next.unconscious = true;
-    next.conditions.push('昏迷');
-    notes.push(`${next.name} 昏迷`);
+
+  let conCheck: CheckResult | undefined;
+  let knockedOut = false;
+
+  // 2. 重伤但还清醒 → CON 检定，失败昏迷
+  if (major && hp > 0 && typeof options.con === 'number' && options.rollSkill) {
+    conCheck = options.rollSkill('体质', options.con, 'regular');
+    if (!conCheck.success) {
+      knockedOut = true;
+      next.unconscious = true;
+      next.conditions.push('昏迷');
+      notes.push(`${next.name} 因重伤昏迷（体质检定失败）`);
+    }
   }
-  return { combatant: next, notes };
+
+  // 3/4. HP 归零：重伤才是濒死，否则只是昏迷
+  if (hp <= 0) {
+    if (next.majorWound) {
+      next.dying = true;
+      next.unconscious = false;
+      next.conditions.push('濒死');
+      notes.push(`${next.name} 陷入濒死`);
+    } else {
+      next.unconscious = true;
+      next.dying = false;
+      next.conditions.push('昏迷');
+      notes.push(`${next.name} 因失血昏迷（未重伤）`);
+    }
+  }
+
+  return { combatant: next, notes, conCheck, knockedOut };
+}
+
+/* ------------------------------------------------------------------ */
+/* 急救 / 医学 / 自然恢复 / 环境伤害（任务 8）                            */
+/* ------------------------------------------------------------------ */
+
+/** 急救：稳定濒死，回复 1 点 HP */
+export function useFirstAid(input: {
+  hp: number;
+  dying: boolean;
+  target: number;
+  rollSkill: (skill: string, target: number, difficulty?: CheckDifficulty) => CheckResult;
+}): { success: boolean; stabilized: boolean; healed: number; hpAfter: number; check: CheckResult; detail: string } {
+  const check = input.rollSkill('急救', input.target, 'regular');
+  const success = check.success;
+  const healed = success ? 1 : 0;
+  return {
+    success,
+    stabilized: success && input.dying,
+    healed,
+    hpAfter: input.hp + healed,
+    check,
+    detail: success
+      ? `急救成功：${input.dying ? '摆脱濒死，' : ''}回复 1 点 HP`
+      : '急救失败：伤情没有稳定',
+  };
+}
+
+/** 医学：治疗回复 1D3 点 HP（急救之后的后续治疗） */
+export function useMedicine(input: {
+  hp: number;
+  target: number;
+  rng: Rng;
+  rollSkill: (skill: string, target: number, difficulty?: CheckDifficulty) => CheckResult;
+}): { success: boolean; healed: number; hpAfter: number; check: CheckResult; detail: string } {
+  const check = input.rollSkill('医学', input.target, 'regular');
+  const healed = check.success ? rollDie(3, input.rng) : 0;
+  return {
+    success: check.success,
+    healed,
+    hpAfter: input.hp + healed,
+    check,
+    detail: check.success ? `医学治疗成功：回复 ${healed} 点 HP` : '医学治疗失败：没有起色',
+  };
+}
+
+/**
+ * 自然恢复：
+ *  - 未重伤：每天 +1 HP；
+ *  - 重伤：每周做一次体质检定，成功 +1D3。
+ */
+export function naturalRecovery(input: {
+  hp: number;
+  hpMax: number;
+  majorWound: boolean;
+  con?: number;
+  rng: Rng;
+  rollSkill?: (skill: string, target: number, difficulty?: CheckDifficulty) => CheckResult;
+}): { hpAfter: number; healed: number; success: boolean; check?: CheckResult; detail: string } {
+  if (!input.majorWound) {
+    return {
+      hpAfter: Math.min(input.hpMax, input.hp + 1),
+      healed: 1,
+      success: true,
+      detail: '未重伤：自然恢复 1 点 HP',
+    };
+  }
+  if (typeof input.con !== 'number' || !input.rollSkill) {
+    return { hpAfter: input.hp, healed: 0, success: false, detail: '重伤恢复需要体质检定' };
+  }
+  const check = input.rollSkill('体质', input.con, 'regular');
+  const healed = check.success ? rollDie(3, input.rng) : 0;
+  return {
+    hpAfter: Math.min(input.hpMax, input.hp + healed),
+    healed,
+    success: check.success,
+    check,
+    detail: check.success ? `重伤恢复检定成功：+${healed} HP` : '重伤恢复检定失败：本周没有恢复',
+  };
+}
+
+export type EnvironmentHazard = 'fall-grass' | 'fall-concrete' | 'fire' | 'drowning' | 'electricity';
+
+/** 环境伤害表达式（每 10 英尺 / 每轮） */
+export const ENVIRONMENT_DAMAGE: Record<EnvironmentHazard, { expr: string; unit: string; note: string }> = {
+  'fall-grass': { expr: '1d6', unit: '每 10 英尺', note: '摔在草地、泥地等软地面' },
+  'fall-concrete': { expr: '1d10', unit: '每 10 英尺', note: '摔在混凝土、岩石等硬地面' },
+  fire: { expr: '1d6', unit: '每轮', note: '普通火焰灼烧' },
+  drowning: { expr: '1d6', unit: '每轮', note: '溺水 / 窒息（CON 检定失败后）' },
+  electricity: { expr: '1d10', unit: '每次', note: '强电流' },
+};
+
+/** 掷一次环境伤害；距离按 10 英尺一段折算（坠落） */
+export function rollEnvironmentDamage(
+  hazard: EnvironmentHazard,
+  rng: Rng,
+  distanceFeet = 10,
+): { damage: number; expr: string; detail: string } {
+  const def = ENVIRONMENT_DAMAGE[hazard];
+  const segments =
+    hazard === 'fall-grass' || hazard === 'fall-concrete'
+      ? Math.max(1, Math.ceil(distanceFeet / 10))
+      : 1;
+  let damage = 0;
+  for (let i = 0; i < segments; i++) damage += Math.max(0, rollDelta(def.expr, rng));
+  return {
+    damage,
+    expr: segments > 1 ? `${def.expr}×${segments}` : def.expr,
+    detail: `环境伤害（${def.note}）：${damage} 点`,
+  };
 }
 
 /** 推进到下一个行动者，一轮结束则 round+1 */
@@ -605,12 +829,15 @@ export interface ImprovementResult {
 /**
  * 技能成长：幕间对「用过且成功过」的技能各掷一次 d100。
  * 掷出 > 当前技能值（或 >95）→ +1d10。
+ *
+ * 任务 12 修正：旧实现是 `1 + rollDie(10)`，等于必得 2–11 点；
+ * 官方是掷 1D10（1–10）。
  */
 export function improvementCheck(skill: string, value: number, rng: Rng): ImprovementResult {
   const roll = rollDie(100, rng);
   const threshold = Math.min(value, 95);
   const grew = roll > threshold || roll > 95;
-  const gained = grew ? 1 + rollDie(10, rng) : 0;
+  const gained = grew ? rollDie(10, rng) : 0;
   const after = Math.min(99, value + gained);
   return {
     skill,
@@ -623,8 +850,7 @@ export function improvementCheck(skill: string, value: number, rng: Rng): Improv
   };
 }
 
-/** 从技能表里取出值；技能表里没有时回落到属性，最后才返回 null */
-export function skillValueOf(sheet: CocSheet | undefined, skill: string): number | null {
+/** 从技能表里取出值；技能表里没有时回落到属性，最后才返回 null */export function skillValueOf(sheet: CocSheet | undefined, skill: string): number | null {
   if (!sheet) return null;
   const hit = sheet.skills.find((s) => s.name === skill);
   if (hit) return hit.value;
@@ -704,4 +930,24 @@ export function psychoanalysisTherapy(input: {
     : `治疗检定 ${roll}/${threshold} 失败，本月没有进展`;
 
   return { success, roll, threshold, sanGain, recovered, sanity: next, detail };
+}
+
+/* ------------------------------------------------------------------ */
+/* 章节幸运恢复（任务 12）                                               */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 进入新章节时恢复幸运。规则包没声明 `luckRecover.perChapter` 就不恢复
+ * （默认关闭，避免把 COC 的「幸运是稀缺资源」改成无限资源）。
+ */
+export function recoverLuckOnChapter(
+  sheet: CocSheet,
+  pack: RulePack,
+): { sheet: CocSheet; recovered: number } {
+  const amount = Math.max(0, Math.round(pack.luckRecover?.perChapter ?? 0));
+  if (!amount) return { sheet, recovered: 0 };
+  const cur = resourceValue(sheet, 'luck');
+  const max = resourceMax(sheet, 'luck') || cur;
+  const next = Math.min(max, cur + amount);
+  return { sheet: withResource(sheet, 'luck', next), recovered: next - cur };
 }
