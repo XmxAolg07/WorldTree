@@ -138,6 +138,7 @@ function sheetText(
     // 装备只注入当前携带的 1–3 件，避免把整张武器表塞进上下文（任务 9）
     sheet.weapons?.length ? `携带武器：${sheet.weapons.slice(0, 3).join('、')}` : '',
     sheet.armor?.length ? `穿戴护甲：${sheet.armor.slice(0, 3).join('、')}` : '',
+    sheet.vehicles?.length ? `载具：${sheet.vehicles.slice(0, 2).join('、')}` : '',
     typeof sheet.cash === 'number' ? `现金：${sheet.cash}` : '',
     // 只注入已学法术，不把法术表整本塞进去（任务 11）
     learnedSpells(sheet).length

@@ -14,6 +14,7 @@ import {
   resourceValue,
   skillBaseOf,
   skillSpendSummary,
+  syncCreditRating,
   withResource,
   withResourceMax,
   type CharacterAbility,
@@ -176,7 +177,26 @@ const isCocSheet = computed(() => ['coc7', 'coc-d100'].includes(sheetPack.value?
 
 const currentOccupation = computed<CocOccupation | null>(() => {
   const id = form.sheet?.occupationId;
-  if (!id) return null;
+  if (id === undefined) return null;
+  // 0 = 自定义职业：给一个 EDU×4 的默认点数公式，技能由玩家自由添加
+  if (id === 0) {
+    return {
+      index: 0,
+      name: '自定义职业',
+      creditMin: 0,
+      creditMax: 99,
+      creditText: '0-99',
+      attrFormula: 'EDU*4',
+      attrFormulaText: '教育×4（自定义默认）',
+      attrChoices: [],
+      pointsFormula: 'EDU*4',
+      skillsText: '',
+      skills: [],
+      skillChoices: [],
+      relations: '',
+      description: '自定义职业：本职技能由玩家自行添加并勾选。',
+    };
+  }
   return COC_OCCUPATIONS.find((o) => o.index === id) ?? null;
 });
 
@@ -189,15 +209,45 @@ const spend = computed(() => {
 /** 职业属性含「或」时，玩家在每个分组里各选一个 */
 const attrChoiceOptions = computed(() => currentOccupation.value?.attrChoices ?? []);
 
+/** 职业太多，给一个搜索框过滤（任务 3 反馈） */
+const occKeyword = ref('');
+const filteredOccupations = computed(() => {
+  const q = occKeyword.value.trim().toLowerCase();
+  if (!q) return COC_OCCUPATIONS;
+  return COC_OCCUPATIONS.filter(
+    (o) =>
+      o.name.toLowerCase().includes(q) ||
+      o.creditText.includes(q) ||
+      o.skills.some((s) => s.toLowerCase().includes(q)),
+  );
+});
+
+/** 信用评级就是技能表里的「信用评级」，显示与写入都走它 */
+const creditValue = computed(() => {
+  const s = form.sheet?.skills.find((x) => x.name === '信用评级');
+  return s ? s.value : form.sheet?.creditRating ?? 0;
+});
+
 function skillBaseValue(name: string): number {
   return form.sheet && schema.value ? skillBaseOf(form.sheet, schema.value, name) : 0;
 }
 
 /** 选择职业：加入本职技能、标记点数池，不清空已加的点 */
 function chooseOccupation(index: number): void {
-  const occ = COC_OCCUPATIONS.find((o) => o.index === index);
-  if (!occ || !form.sheet) return;
+  if (!form.sheet) return;
   const sheet = form.sheet;
+  // 0 = 自定义职业：不套模板，技能全由玩家自己加
+  if (!index) {
+    sheet.occupationId = 0;
+    sheet.occupationName = '自定义职业';
+    sheet.creditRating = creditValue.value || 0;
+    // 自定义职业默认按 EDU×4 算职业点；技能由玩家自己加并勾选本职
+    sheet.occupationAttrFormula = 'EDU*4';
+    toast('已切换为自定义职业：职业技能请在下方自行添加，并勾选「本职」');
+    return;
+  }
+  const occ = COC_OCCUPATIONS.find((o) => o.index === index);
+  if (!occ) return;
   sheet.occupationId = occ.index;
   sheet.occupationName = occ.name;
   sheet.occupationAttrFormula = occ.attrFormula ?? null;
@@ -229,6 +279,23 @@ function chooseOccupation(index: number): void {
       paidWith: 'occupation',
     });
   }
+
+  // 信用评级 = 技能「信用评级」：标记为本职、吃职业点，并同步到信用评级数值
+  const credit = sheet.skills.find((s) => s.name === '信用评级');
+  const creditVal = Math.max(occ.creditMin ?? 0, Math.min(occ.creditMax ?? 99, sheet.creditRating ?? 0));
+  sheet.creditRating = creditVal;
+  if (credit) {
+    credit.value = creditVal;
+    credit.occupation = true;
+    credit.paidWith = 'occupation';
+  } else {
+    sheet.skills.push({
+      name: '信用评级',
+      value: creditVal,
+      occupation: true,
+      paidWith: 'occupation',
+    });
+  }
   syncDerived();
 }
 
@@ -242,7 +309,16 @@ function chooseAttrGroup(groupIndex: number, formula: string): void {
 
 function setCredit(value: number): void {
   if (!form.sheet) return;
-  form.sheet.creditRating = Number.isFinite(value) ? Math.max(0, Math.min(99, Math.round(value))) : 0;
+  const v = Number.isFinite(value) ? Math.max(0, Math.min(99, Math.round(value))) : 0;
+  form.sheet.creditRating = v;
+  const credit = form.sheet.skills.find((s) => s.name === '信用评级');
+  if (credit) {
+    credit.value = v;
+    credit.occupation = true;
+    credit.paidWith = credit.paidWith ?? 'occupation';
+  } else {
+    form.sheet.skills.push({ name: '信用评级', value: v, occupation: true, paidWith: 'occupation' });
+  }
 }
 
 function toggleOccupation(i: number): void {
@@ -288,7 +364,7 @@ function setBackground(key: string, value: string): void {
 }
 
 /** 装备（任务 9）：武器 / 护甲 / 现金 */
-function setSheetList(key: 'weapons' | 'armor' | 'spells', value: string): void {
+function setSheetList(key: 'weapons' | 'armor' | 'vehicles' | 'spells', value: string): void {
   if (!form.sheet) return;
   form.sheet[key] = value
     .split(/[、,，]+/)
@@ -390,7 +466,10 @@ async function save() {
   try {
     // 面板带上它归属的规则书，这样它被放进任何世界都知道该怎么渲染
     const sheet = form.sheet
-      ? { ...form.sheet, rulePackId: sheetPackId.value ?? form.sheet.rulePackId ?? undefined }
+      ? syncCreditRating({
+          ...form.sheet,
+          rulePackId: sheetPackId.value ?? form.sheet.rulePackId ?? undefined,
+        })
       : undefined;
     const next = await api.updateCharacter(form.id, {
       ...form,
@@ -777,21 +856,31 @@ onMounted(load);
                 职业属性里的「或」需要你二选一，不会自动取最大值。
               </p>
               <div class="wt-form-row" style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap">
+                <mdui-text-field
+                  v-model="occKeyword"
+                  placeholder="搜索职业名 / 技能"
+                  variant="outlined"
+                  clearable
+                  style="min-width: 180px; flex: 0 1 200px"
+                >
+                  <span slot="icon" class="material-icons-outlined">search</span>
+                </mdui-text-field>
                 <mdui-select
-                  :value="form.sheet.occupationId ? String(form.sheet.occupationId) : ''"
+                  :value="form.sheet.occupationId !== undefined ? String(form.sheet.occupationId) : ''"
                   variant="outlined"
                   placeholder="选择职业"
                   style="min-width: 220px"
                   @change="chooseOccupation(Number(evValue($event)))"
                 >
-                  <mdui-menu-item v-for="o in COC_OCCUPATIONS" :key="o.index" :value="String(o.index)">
+                  <mdui-menu-item value="0">自定义职业（自由添加技能）</mdui-menu-item>
+                  <mdui-menu-item v-for="o in filteredOccupations" :key="o.index" :value="String(o.index)">
                     {{ o.name }}
                   </mdui-menu-item>
                 </mdui-select>
                 <label class="wt-small" style="display: inline-flex; align-items: center; gap: 6px">
                   信用评级
                   <input
-                    :value="form.sheet.creditRating ?? 0"
+                    :value="creditValue"
                     type="number"
                     min="0"
                     max="99"
@@ -804,6 +893,9 @@ onMounted(load);
                   职业范围 {{ currentOccupation.creditText || '—' }}（仅提示）
                 </span>
               </div>
+              <p class="wt-small wt-muted" style="margin: 6px 0 0">
+                信用评级就是技能表里的「信用评级」，会一起算进职业点消耗（本职技能，软上限 80）。
+              </p>
 
               <div v-if="attrChoiceOptions.length" class="wt-small" style="margin-top: 8px">
                 <div class="wt-muted">职业属性（每组选一个）：</div>
@@ -997,6 +1089,13 @@ onMounted(load);
                   variant="outlined"
                   style="flex: 1 1 220px"
                   @input="setSheetList('armor', ($event.target as any).value)"
+                ></mdui-text-field>
+                <mdui-text-field
+                  :model-value="(form.sheet.vehicles ?? []).join('、')"
+                  label="载具（自由填写，用顿号分隔）"
+                  variant="outlined"
+                  style="flex: 1 1 220px"
+                  @input="setSheetList('vehicles', ($event.target as any).value)"
                 ></mdui-text-field>
                 <label class="wt-small" style="display: inline-flex; align-items: center; gap: 6px">
                   现金

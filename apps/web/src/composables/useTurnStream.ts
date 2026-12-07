@@ -179,9 +179,6 @@ export function useTurnStream(deps: UseTurnStreamDeps) {
     const ctrl = new AbortController();
     abortCtrl.value = ctrl;
 
-    // 本地先清掉暂停标记，避免按钮在流式期间重复可点
-    session.value.state = { ...session.value.state, pendingCheck: undefined };
-
     let assistantDraft: Message | null = null;
 
     try {
@@ -190,6 +187,10 @@ export function useTurnStream(deps: UseTurnStreamDeps) {
         onEvent: (ev) => {
           switch (ev.type) {
             case 'start':
+              // 服务端已受理，这时才清本地暂停标记；失败时保留按钮可重试
+              if (session.value) {
+                session.value.state = { ...session.value.state, pendingCheck: undefined };
+              }
               assistantDraft = {
                 id: ev.messageId,
                 sessionId: session.value!.id,

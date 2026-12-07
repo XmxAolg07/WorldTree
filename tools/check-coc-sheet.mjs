@@ -175,5 +175,18 @@ const spend3 = skillSpendSummary(pointSheet, { skills }, occ2);
 ok('换职业后点数按新公式重算', spend3.occupationBudget === 280);
 ok('换职业不丢已加的点', pointSheet.skills.find((s) => s.name === '会计').value === 85);
 
+// 信用评级 = 技能「信用评级」，一起消耗职业点
+pointSheet.skills.push({ name: '信用评级', value: 30, occupation: true, paidWith: 'occupation' });
+const spendCredit = skillSpendSummary(pointSheet, { skills }, occ2);
+ok(
+  '信用评级计入职业点消耗',
+  spendCredit.occupationSpent === spend1.occupationSpent + 30,
+  `${spendCredit.occupationSpent}`,
+);
+const synced = normalizeSheet({ ...pointSheet, creditRating: 30 });
+ok('normalize 后信用评级与技能同步', synced.creditRating === 30 && synced.skills.find((s) => s.name === '信用评级')?.value === 30);
+const synced2 = normalizeSheet({ ...pointSheet, skills: pointSheet.skills.filter((s) => s.name !== '信用评级'), creditRating: 12 });
+ok('老卡只有 creditRating 时自动补技能', synced2.skills.find((s) => s.name === '信用评级')?.value === 12);
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);

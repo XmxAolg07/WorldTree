@@ -321,6 +321,8 @@ export interface CocSheet {
   weapons?: string[];
   /** 穿戴护甲（名字对应防具表） */
   armor?: string[];
+  /** 载具（自由填写，任务 9/3 反馈） */
+  vehicles?: string[];
   /** 现金（按时代计价，任务 9） */
   cash?: number;
   /** 已学法术（对应 coc-spells 的 id，任务 11） */

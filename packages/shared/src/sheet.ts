@@ -170,6 +170,32 @@ export function sanMaxOf(sheet: CocSheet): number {
 }
 
 /**
+ * 信用评级就是技能表里的「信用评级」（任务 3 反馈）：
+ * 两者必须同步，否则会出现「填了信用评级但职业点没扣」。
+ * 老卡只有 `creditRating` 字段时，自动补一条技能。
+ */
+export function syncCreditRating(sheet: CocSheet): CocSheet {
+  const skills = sheet.skills ?? [];
+  const idx = skills.findIndex((s) => s.name === '信用评级');
+  if (idx >= 0) {
+    const value = Math.max(0, Math.min(99, Math.round(skills[idx].value || 0)));
+    const nextSkills = skills.map((s, i) =>
+      i === idx ? { ...s, value, occupation: s.occupation ?? true, paidWith: s.paidWith ?? 'occupation' } : s,
+    );
+    if (sheet.creditRating === value && nextSkills[idx].occupation === skills[idx].occupation) return sheet;
+    return { ...sheet, skills: nextSkills, creditRating: value };
+  }
+  if (sheet.creditRating === undefined) return sheet;
+  return {
+    ...sheet,
+    skills: [
+      ...skills,
+      { name: '信用评级', value: Math.max(0, sheet.creditRating), occupation: true, paidWith: 'occupation' },
+    ],
+  };
+}
+
+/**
  * 把 SAN 上限压到 99 − 神话，并把当前值夹到范围内。
  * 纯函数；建卡 / 继承 / 神话加点后调用。
  */
@@ -644,7 +670,7 @@ export function normalizeSheet(sheet: CocSheet | undefined | null): CocSheet | u
   if (typeof out.sanMax !== 'number') out.sanMax = 0;
   if (out.luck === undefined) out.luck = out.attributes.LUCK;
   if (out.luckMax === undefined) out.luckMax = out.attributes.LUCK;
-  return capSanMax(out);
+  return capSanMax(syncCreditRating(out));
 }
 
 /** 面板是否「能用」：至少要有一个属性或一个资源 */

@@ -260,8 +260,9 @@ export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): Asy
       meta: { memberId: actingMember?.id, ...(req.privateTo ? { pov: req.privateTo } : {}) },
       createdAt: Date.now(),
     });
-    yield { type: 'start', sessionId: session.id, messageId: assistantId };
   }
+  // 续跑也必须发 start：前端靠它创建 assistant 草稿，否则流式 token 无处可挂
+  yield { type: 'start', sessionId: session.id, messageId: assistantId };
 
   // 本回合种子：会话种子 + 已发生的回合数，保证「同一存档点重演结果不变」。
   // 续跑时复用 A 阶段存下的种子，并把已经消耗过的 rng 次数快进掉，
@@ -726,6 +727,8 @@ export async function* runTurn(req: ChatRequest, abortSignal?: AbortSignal): Asy
     const { pendingCheck: _consumed, ...rest } = state;
     state = { ...rest, events: rest.events ?? emptyEventState() };
     if (actingMember?.sheet) state = { ...state, sheet: actingMember.sheet };
+    // 把「重投/改判后的新检定」立刻推给前端，玩家能立刻看到新点数
+    if (checks.length) yield { type: 'checks', checks };
   }
 
   /* ---------- 6. 事件（回合结束前、叙事前） ---------- */
